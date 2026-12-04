@@ -371,6 +371,7 @@ def test_migrations_upgrade_downgrade_and_reupgrade_empty_database() -> None:
     )
     asyncio.run(_assert_portfolio_storage_constraints())
     asyncio.run(_assert_v2_fill_journal_clears_cost())
+    asyncio.run(_assert_v2_wide_fill_journal_round_trips())
     assert asyncio.run(_pnl_settlements_state()) == (
         True,
         ("attribution_id",),
@@ -4199,6 +4200,45 @@ async def _assert_v2_fill_journal_clears_cost() -> None:
             partial = {line.account_code: line.amount for line in stored[2].lines}
             assert partial[ACCOUNT_POSITION_COST] == Decimal("-0.233333333333333333")
             assert partial[ACCOUNT_REALIZED_TRADING_PNL] == Decimal("-0.266666666666666667")
+    finally:
+        await engine.dispose()
+
+
+async def _assert_v2_wide_fill_journal_round_trips() -> None:
+    position = None
+    for quantity, price in (("1e19", "0.5"), ("1", "0.500000000000000001")):
+        buy = _repository_fill("journal_wide_buy").model_copy(
+            update={"quantity": Decimal(quantity), "price": Decimal(price)}
+        )
+        position = apply_fill_to_position_v2(position, buy, currency="USD").position
+    sell = _repository_fill("journal_wide_sell").model_copy(
+        update={
+            "side": Side.SELL,
+            "quantity": Decimal("10000000000000000001"),
+            "price": Decimal("0.5"),
+            "fee": None,
+        }
+    )
+    projection = apply_fill_to_position_v2(position, sell, currency="USD")
+    entry = build_fill_journal_entry(
+        fill=sell,
+        projection=projection,
+        source_event_id=EventId("evt_v2_fill_journal_wide"),
+        created_at=sell.received_at,
+    )
+    assert next(
+        line.amount for line in entry.lines if line.account_code == ACCOUNT_REALIZED_TRADING_PNL
+    ) == Decimal("1e-18")
+    engine = create_database_engine(
+        database_config_from_environment(os.environ, fallback_url=None),
+    )
+    try:
+        session_factory = create_session_factory(engine)
+        async with session_factory() as session:
+            await JournalEntryRepository(session).add(entry)
+            await session.commit()
+        async with session_factory() as session:
+            assert await JournalEntryRepository(session).get(entry.journal_entry_id) == entry
     finally:
         await engine.dispose()
 
