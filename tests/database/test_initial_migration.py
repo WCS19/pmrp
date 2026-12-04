@@ -16,6 +16,12 @@ from sqlalchemy import bindparam, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from pmrp.portfolio import (
+    ACCOUNT_POSITION_COST,
+    ACCOUNT_REALIZED_TRADING_PNL,
+    apply_fill_to_position_v2,
+    build_fill_journal_entry,
+)
 from pmrp.schemas.enums import LiquidityRole, Side
 from pmrp.schemas.identifiers import AccountId, EventId, FillId
 from pmrp.schemas.numeric import Money
@@ -44,6 +50,7 @@ from pmrp.storage.repositories import (
     FillIdRepository,
     FillRecord,
     FillRepository,
+    JournalEntryRepository,
     PositionRepository,
     ReconciliationResultRepository,
 )
@@ -363,6 +370,8 @@ def test_migrations_upgrade_downgrade_and_reupgrade_empty_database() -> None:
         "-2.100000000000000000",
     )
     asyncio.run(_assert_portfolio_storage_constraints())
+    asyncio.run(_assert_v2_fill_journal_clears_cost())
+    asyncio.run(_assert_v2_wide_fill_journal_round_trips())
     assert asyncio.run(_pnl_settlements_state()) == (
         True,
         ("attribution_id",),
@@ -4134,6 +4143,102 @@ async def _portfolio_storage_state() -> tuple[
                 _numeric_18_text(inserted_journal_lines[0][0]),
                 _numeric_18_text(inserted_journal_lines[1][0]),
             )
+    finally:
+        await engine.dispose()
+
+
+async def _assert_v2_fill_journal_clears_cost() -> None:
+    engine = create_database_engine(
+        database_config_from_environment(os.environ, fallback_url=None),
+    )
+    session_factory = create_session_factory(engine)
+    entries = []
+    position = None
+    for number, (side, quantity, price) in enumerate(
+        (
+            (Side.BUY, "1", "0.30"),
+            (Side.BUY, "2", "0.20"),
+            (Side.SELL, "1", "0.50"),
+            (Side.SELL, "2", "0.50"),
+        )
+    ):
+        fill = _repository_fill(f"journal_{number}").model_copy(
+            update={"side": side, "quantity": Decimal(quantity), "price": Decimal(price)}
+        )
+        projection = apply_fill_to_position_v2(position, fill, currency="USD")
+        position = projection.position
+        entries.append(
+            build_fill_journal_entry(
+                fill=fill,
+                projection=projection,
+                source_event_id=EventId(f"evt_v2_fill_journal_{number}"),
+                created_at=fill.received_at,
+            )
+        )
+    try:
+        async with session_factory() as session:
+            await JournalEntryRepository(session).add_many(entries)
+            await session.commit()
+        async with session_factory() as session:
+            repository = JournalEntryRepository(session)
+            stored = []
+            for entry in entries:
+                durable = await repository.get(entry.journal_entry_id)
+                assert durable == entry
+                assert durable is not None
+                assert sum(line.amount for line in durable.lines) == 0
+                stored.append(durable)
+            assert (
+                sum(
+                    line.amount
+                    for entry in stored
+                    for line in entry.lines
+                    if line.account_code == ACCOUNT_POSITION_COST
+                )
+                == 0
+            )
+            partial = {line.account_code: line.amount for line in stored[2].lines}
+            assert partial[ACCOUNT_POSITION_COST] == Decimal("-0.233333333333333333")
+            assert partial[ACCOUNT_REALIZED_TRADING_PNL] == Decimal("-0.266666666666666667")
+    finally:
+        await engine.dispose()
+
+
+async def _assert_v2_wide_fill_journal_round_trips() -> None:
+    position = None
+    for quantity, price in (("1e19", "0.5"), ("1", "0.500000000000000001")):
+        buy = _repository_fill("journal_wide_buy").model_copy(
+            update={"quantity": Decimal(quantity), "price": Decimal(price)}
+        )
+        position = apply_fill_to_position_v2(position, buy, currency="USD").position
+    sell = _repository_fill("journal_wide_sell").model_copy(
+        update={
+            "side": Side.SELL,
+            "quantity": Decimal("10000000000000000001"),
+            "price": Decimal("0.5"),
+            "fee": None,
+        }
+    )
+    projection = apply_fill_to_position_v2(position, sell, currency="USD")
+    entry = build_fill_journal_entry(
+        fill=sell,
+        projection=projection,
+        source_event_id=EventId("evt_v2_fill_journal_wide"),
+        created_at=sell.received_at,
+    )
+    assert next(
+        line.amount for line in entry.lines if line.account_code == ACCOUNT_REALIZED_TRADING_PNL
+    ) == Decimal("1e-18")
+    engine = create_database_engine(
+        database_config_from_environment(os.environ, fallback_url=None),
+    )
+    try:
+        session_factory = create_session_factory(engine)
+        async with session_factory() as session:
+            await JournalEntryRepository(session).add(entry)
+            await session.commit()
+        async with session_factory() as session:
+            assert await JournalEntryRepository(session).get(entry.journal_entry_id) == entry
     finally:
         await engine.dispose()
 

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import ROUND_HALF_EVEN, Context, Decimal, Inexact, InvalidOperation, localcontext
+from decimal import Decimal, localcontext
 from typing import Final
 
 from pmrp.portfolio.carrying_cost import (
+    ledger_arithmetic_context,
     reporting_average,
     require_ledger_amount,
     split_carrying_cost,
@@ -216,18 +217,7 @@ def apply_fill_to_position_v2(
         _validate_existing_position(position, fill, currency=currency, position_id=position_id)
         _validate_fill_order(existing_last_updated_at=position.last_updated_at, fill=fill)
 
-    # Both factors have at most 38 digits, so products can be computed exactly.
-    context = Context(
-        prec=80,
-        rounding=ROUND_HALF_EVEN,
-        Emin=-80,
-        Emax=80,
-        capitals=1,
-        clamp=0,
-        flags=[],
-        traps=[Inexact, InvalidOperation],
-    )
-    with localcontext(context):
+    with localcontext(ledger_arithmetic_context()):
         fill_quantity = _signed_fill_quantity(fill)
         quantity = existing_quantity + fill_quantity
         closed_quantity = _ZERO

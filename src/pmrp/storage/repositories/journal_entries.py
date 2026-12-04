@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable
+from decimal import localcontext
 
 from sqlalchemy import Select, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from pmrp.portfolio.carrying_cost import ledger_arithmetic_context
 from pmrp.schemas.identifiers import EventId
 from pmrp.schemas.portfolio import AccountingJournalEntry, JournalLine
 from pmrp.storage.errors import InvariantViolationError, classify_storage_error
@@ -184,24 +186,25 @@ def journal_entry_from_rows(
 
     ordered_line_rows = tuple(sorted(line_rows, key=lambda row: row.line_number))
     _validate_line_rows_for_header(header_row, ordered_line_rows)
-    return AccountingJournalEntry(
-        journal_entry_id=header_row.journal_entry_id,
-        occurred_at=header_row.occurred_at,
-        source_event_id=EventId(header_row.source_event_id),
-        reference_type=header_row.reference_type,
-        reference_id=header_row.reference_id,
-        lines=tuple(
-            JournalLine(
-                account_code=line.account_code,
-                amount=line.amount,
-                currency=line.currency,
-                description=line.description,
-            )
-            for line in ordered_line_rows
-        ),
-        description=header_row.description,
-        created_at=header_row.created_at,
-    )
+    with localcontext(ledger_arithmetic_context()):
+        return AccountingJournalEntry(
+            journal_entry_id=header_row.journal_entry_id,
+            occurred_at=header_row.occurred_at,
+            source_event_id=EventId(header_row.source_event_id),
+            reference_type=header_row.reference_type,
+            reference_id=header_row.reference_id,
+            lines=tuple(
+                JournalLine(
+                    account_code=line.account_code,
+                    amount=line.amount,
+                    currency=line.currency,
+                    description=line.description,
+                )
+                for line in ordered_line_rows
+            ),
+            description=header_row.description,
+            created_at=header_row.created_at,
+        )
 
 
 def _journal_entries_from_rows(
