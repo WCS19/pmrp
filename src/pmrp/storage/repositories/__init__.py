@@ -18,6 +18,7 @@ from pmrp.storage.repositories.cash_balances import (
 )
 from pmrp.storage.repositories.event_contracts import CanonicalEventContract
 from pmrp.storage.repositories.fill_ids import FillIdRepository
+from pmrp.storage.repositories.fills import FillRepository
 from pmrp.storage.repositories.journal_entries import (
     JournalEntryRepository,
     journal_entry_from_rows,
@@ -85,6 +86,7 @@ __all__ = [
     "CashBalanceRecord",
     "CashBalanceRepository",
     "FillIdRepository",
+    "FillRepository",
     "JournalEntryRepository",
     "KillSwitchRepository",
     "OutboxMessageRepository",
