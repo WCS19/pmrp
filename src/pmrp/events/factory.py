@@ -97,6 +97,7 @@ class EventFactory:
         simulation_session_id: SimulationSessionId | None = None,
         quality_flags: tuple[DataQualityFlag, ...] = (),
         attributes: Mapping[str, object] | None = None,
+        schema_version: int | None = None,
     ) -> EventEnvelope:
         published_at = self._clock.now()
         event_id = self._identifier_generator.event_id(published_at)
@@ -109,7 +110,9 @@ class EventFactory:
         return EventEnvelope(
             event_id=event_id,
             event_type=event_type,
-            schema_version=self._registry.schema_version_for(event_type),
+            schema_version=self._registry.schema_version_for(
+                event_type, schema_version=schema_version
+            ),
             occurred_at=effective_occurred_at,
             received_at=effective_received_at,
             published_at=published_at,

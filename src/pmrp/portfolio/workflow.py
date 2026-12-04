@@ -14,6 +14,7 @@ from pmrp.schemas.events import (
     PortfolioMismatchDetectedEvent,
     PortfolioReconciledEvent,
     PositionChangedEvent,
+    PositionChangedEventV2,
 )
 from pmrp.schemas.portfolio import ReconciliationResult
 
@@ -23,6 +24,7 @@ _PORTFOLIO_EVENT_TYPES = (
     PortfolioMismatchDetectedEvent,
     PortfolioReconciledEvent,
     PositionChangedEvent,
+    PositionChangedEventV2,
 )
 
 

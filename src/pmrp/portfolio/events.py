@@ -16,12 +16,14 @@ from pmrp.schemas.events import (
     PortfolioMismatchDetectedEvent,
     PortfolioReconciledEvent,
     PositionChangedEvent,
+    PositionChangedEventV2,
 )
 from pmrp.schemas.identifiers import CausationRef, CorrelationId, FillId
 from pmrp.schemas.portfolio import (
     CashBalance,
     PnlAttribution,
     Position,
+    PositionV2,
     ReconciliationResult,
     ReconciliationStatus,
 )
@@ -32,6 +34,7 @@ type PortfolioCanonicalEvent = (
     | PortfolioMismatchDetectedEvent
     | PortfolioReconciledEvent
     | PositionChangedEvent
+    | PositionChangedEventV2
 )
 type PortfolioReconciliationEvent = PortfolioMismatchDetectedEvent | PortfolioReconciledEvent
 
@@ -57,6 +60,35 @@ class PortfolioEventFactory:
         return PositionChangedEvent(
             envelope=self.event_factory.create_envelope(
                 event_type=PORTFOLIO_POSITION_CHANGED_EVENT_TYPE,
+                schema_version=1,
+                producer=self.producer,
+                occurred_at=current_position.last_updated_at,
+                exchange=current_position.exchange,
+                market_id=current_position.market_id,
+                account_id=current_position.account_id,
+                correlation_id=correlation_id,
+                causation_id=causation_id,
+            ),
+            previous_position=previous_position,
+            current_position=current_position,
+            source_fill_id=source_fill_id,
+        )
+
+    def build_position_changed_event_v2(
+        self,
+        *,
+        current_position: PositionV2,
+        previous_position: PositionV2 | None = None,
+        source_fill_id: FillId | None = None,
+        correlation_id: CorrelationId | None = None,
+        causation_id: CausationRef | None = None,
+    ) -> PositionChangedEventV2:
+        """Build the position event that includes verified carrying cost."""
+
+        return PositionChangedEventV2(
+            envelope=self.event_factory.create_envelope(
+                event_type=PORTFOLIO_POSITION_CHANGED_EVENT_TYPE,
+                schema_version=2,
                 producer=self.producer,
                 occurred_at=current_position.last_updated_at,
                 exchange=current_position.exchange,

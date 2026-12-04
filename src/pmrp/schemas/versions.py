@@ -78,6 +78,7 @@ def _registered_schemas() -> tuple[RegisteredSchema, ...]:
         PortfolioMismatchDetectedEvent,
         PortfolioReconciledEvent,
         PositionChangedEvent,
+        PositionChangedEventV2,
         RiskApprovedEvent,
         RiskCheckRequestedEvent,
         RiskLimitBreachedEvent,
@@ -257,6 +258,7 @@ def _registered_schemas() -> tuple[RegisteredSchema, ...]:
             SchemaCategory.EVENT,
             PositionChangedEvent,
         ),
+        RegisteredSchema("position_changed_event", 2, SchemaCategory.EVENT, PositionChangedEventV2),
         RegisteredSchema(
             "cash_balance_changed_event",
             1,
