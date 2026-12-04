@@ -1332,7 +1332,7 @@ CREATE TABLE pmrp_portfolio.positions (
     UNIQUE (exchange, account_id, contract_id),
     CHECK (
         carrying_cost_amount IS NULL OR (
-            carrying_cost_amount >= 0 AND (
+            carrying_cost_amount >= 0 AND carrying_cost_amount <> 'NaN'::numeric AND (
                 (quantity = 0 AND carrying_cost_amount = 0 AND average_entry_price IS NULL)
                 OR (quantity <> 0 AND average_entry_price IS NOT NULL)
             )

@@ -39,7 +39,7 @@ class PositionRow(StorageBase):
         Index("ix_positions__account_market", "exchange", "account_id", "market_id"),
         CheckConstraint(
             "carrying_cost_amount IS NULL OR ("
-            "carrying_cost_amount >= 0 AND ("
+            "carrying_cost_amount >= 0 AND carrying_cost_amount <> 'NaN'::numeric AND ("
             "(quantity = 0 AND carrying_cost_amount = 0 AND average_entry_price IS NULL) OR "
             "(quantity <> 0 AND average_entry_price IS NOT NULL)))",
             name="carrying_cost_state",

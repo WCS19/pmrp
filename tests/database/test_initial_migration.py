@@ -4163,6 +4163,10 @@ async def _assert_position_carrying_cost_migration() -> None:
         "WHERE position_id = 'pos_01j00000000000000000000001'"
     )
     await _assert_integrity_error(
+        "UPDATE pmrp_portfolio.positions SET carrying_cost_amount = 'NaN'::numeric "
+        "WHERE position_id = 'pos_01j00000000000000000000001'"
+    )
+    await _assert_integrity_error(
         "UPDATE pmrp_portfolio.positions SET quantity = 0, average_entry_price = NULL "
         "WHERE position_id = 'pos_01j00000000000000000000001'"
     )

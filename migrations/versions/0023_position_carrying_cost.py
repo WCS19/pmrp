@@ -29,7 +29,7 @@ def upgrade() -> None:
         op.f(CHECK),
         TABLE,
         "carrying_cost_amount IS NULL OR ("
-        "carrying_cost_amount >= 0 AND ("
+        "carrying_cost_amount >= 0 AND carrying_cost_amount <> 'NaN'::numeric AND ("
         "(quantity = 0 AND carrying_cost_amount = 0 AND average_entry_price IS NULL) OR "
         "(quantity <> 0 AND average_entry_price IS NOT NULL)))",
         schema=SCHEMA,
