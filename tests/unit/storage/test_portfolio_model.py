@@ -33,6 +33,7 @@ def test_position_row_mapping_matches_database_spec() -> None:
         "outcome_id",
         "quantity",
         "average_entry_price",
+        "carrying_cost_amount",
         "realized_pnl_amount",
         "unrealized_pnl_amount",
         "currency",
@@ -42,13 +43,19 @@ def test_position_row_mapping_matches_database_spec() -> None:
         "last_updated_at",
         "aggregate_version",
     }
+    basis = table.c.carrying_cost_amount
+    assert basis.nullable
+    assert basis.default is None
+    assert basis.server_default is None
+    assert isinstance(basis.type, Numeric)
+    assert (basis.type.precision, basis.type.scale) == (38, 18)
 
 
 @pytest.mark.unit
 def test_position_constraints_and_indexes_match_database_spec() -> None:
     table = PositionRow.__table__
 
-    assert {"uq_positions__exchange_account_contract"} <= {
+    assert {"uq_positions__exchange_account_contract", "ck_positions__carrying_cost_state"} <= {
         constraint.name for constraint in table.constraints
     }
     assert {"ix_positions__account_market"} <= {index.name for index in table.indexes}

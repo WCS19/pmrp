@@ -37,6 +37,13 @@ class PositionRow(StorageBase):
             name="uq_positions__exchange_account_contract",
         ),
         Index("ix_positions__account_market", "exchange", "account_id", "market_id"),
+        CheckConstraint(
+            "carrying_cost_amount IS NULL OR ("
+            "carrying_cost_amount >= 0 AND ("
+            "(quantity = 0 AND carrying_cost_amount = 0 AND average_entry_price IS NULL) OR "
+            "(quantity <> 0 AND average_entry_price IS NOT NULL)))",
+            name="carrying_cost_state",
+        ),
         {"schema": "pmrp_portfolio"},
     )
 
@@ -48,6 +55,7 @@ class PositionRow(StorageBase):
     outcome_id: Mapped[str] = mapped_column(Text, nullable=False)
     quantity: Mapped[Decimal] = mapped_column(Numeric(38, 18), nullable=False)
     average_entry_price: Mapped[Decimal | None] = mapped_column(Numeric(38, 18))
+    carrying_cost_amount: Mapped[Decimal | None] = mapped_column(Numeric(38, 18))
     realized_pnl_amount: Mapped[Decimal] = mapped_column(
         Numeric(38, 18),
         nullable=False,

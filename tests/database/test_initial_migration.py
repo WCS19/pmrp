@@ -64,7 +64,7 @@ def test_migrations_upgrade_downgrade_and_reupgrade_empty_database() -> None:
     command.downgrade(alembic_config, "base")
     command.upgrade(alembic_config, "head")
     assert asyncio.run(_migration_state()) == (
-        "0022_risk_input_snapshots",
+        "0023_position_carrying_cost",
         LOGICAL_SCHEMAS,
         True,
     )
@@ -543,12 +543,16 @@ def test_migrations_upgrade_downgrade_and_reupgrade_empty_database() -> None:
     )
     asyncio.run(_assert_health_audit_constraints())
 
+    command.downgrade(alembic_config, "0022_risk_input_snapshots")
+    command.upgrade(alembic_config, "head")
+    asyncio.run(_assert_position_carrying_cost_migration())
+
     command.downgrade(alembic_config, "base")
     assert asyncio.run(_schemas()) == ()
 
     command.upgrade(alembic_config, "head")
     assert asyncio.run(_migration_state()) == (
-        "0022_risk_input_snapshots",
+        "0023_position_carrying_cost",
         LOGICAL_SCHEMAS,
         True,
     )
@@ -4124,6 +4128,44 @@ async def _portfolio_storage_state() -> tuple[
             )
     finally:
         await engine.dispose()
+
+
+async def _assert_position_carrying_cost_migration() -> None:
+    engine = create_database_engine(
+        database_config_from_environment(os.environ, fallback_url=None),
+    )
+    existing = "pos_01j00000000000000000000001"
+    try:
+        async with engine.begin() as connection:
+            row = (
+                await connection.execute(
+                    text(
+                        "SELECT quantity, average_entry_price, carrying_cost_amount "
+                        "FROM pmrp_portfolio.positions WHERE position_id = :position_id"
+                    ),
+                    {"position_id": existing},
+                )
+            ).one()
+            assert tuple(row) == (Decimal("5"), Decimal("0.42"), None)
+            updated = await connection.execute(
+                text(
+                    "UPDATE pmrp_portfolio.positions SET carrying_cost_amount = 2.10 "
+                    "WHERE position_id = :position_id RETURNING carrying_cost_amount"
+                ),
+                {"position_id": existing},
+            )
+            assert updated.scalar_one() == Decimal("2.10")
+    finally:
+        await engine.dispose()
+
+    await _assert_integrity_error(
+        "UPDATE pmrp_portfolio.positions SET carrying_cost_amount = -1 "
+        "WHERE position_id = 'pos_01j00000000000000000000001'"
+    )
+    await _assert_integrity_error(
+        "UPDATE pmrp_portfolio.positions SET quantity = 0, average_entry_price = NULL "
+        "WHERE position_id = 'pos_01j00000000000000000000001'"
+    )
 
 
 async def _assert_portfolio_storage_constraints() -> None:

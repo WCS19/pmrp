@@ -1319,6 +1319,7 @@ CREATE TABLE pmrp_portfolio.positions (
     outcome_id text NOT NULL,
     quantity numeric(38,18) NOT NULL,
     average_entry_price numeric(38,18),
+    carrying_cost_amount numeric(38,18),
     realized_pnl_amount numeric(38,18) NOT NULL DEFAULT 0,
     unrealized_pnl_amount numeric(38,18) NOT NULL DEFAULT 0,
     currency text NOT NULL,
@@ -1328,7 +1329,15 @@ CREATE TABLE pmrp_portfolio.positions (
     last_updated_at timestamptz NOT NULL,
     aggregate_version bigint NOT NULL DEFAULT 0,
     PRIMARY KEY (position_id),
-    UNIQUE (exchange, account_id, contract_id)
+    UNIQUE (exchange, account_id, contract_id),
+    CHECK (
+        carrying_cost_amount IS NULL OR (
+            carrying_cost_amount >= 0 AND (
+                (quantity = 0 AND carrying_cost_amount = 0 AND average_entry_price IS NULL)
+                OR (quantity <> 0 AND average_entry_price IS NOT NULL)
+            )
+        )
+    )
 );
 ```
 ## Indexes
@@ -1339,6 +1348,12 @@ CREATE INDEX ix_positions__account_market ON pmrp_portfolio.positions (exchange,
 - portfolio view
 - risk exposure
 - reconciliation
+
+`carrying_cost_amount` is the verified remaining basis in the position's
+currency. A null value marks legacy data without verified basis. The additive
+migration leaves those rows unchanged. Any backfill must use auditable replay
+or ledger evidence under [ADR-0005](adr/0005-portfolio-cost-basis-precision.md)
+before the row can be used for v2 accounting.
 ## Operational Rules
 - Inserts and updates must use typed repositories.
 - Financial NUMERIC values must deserialize to Decimal.
