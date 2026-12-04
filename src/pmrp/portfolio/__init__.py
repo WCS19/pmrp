@@ -105,6 +105,7 @@ from pmrp.portfolio.workflow import (
     PortfolioEventUnitOfWork,
     PortfolioEventUnitOfWorkFactory,
     PortfolioEventWorkflow,
+    ReconciliationEventWorkflow,
 )
 
 __all__ = [
@@ -146,6 +147,7 @@ __all__ = [
     "PortfolioReconciliationEvent",
     "PositionProjectionResult",
     "RebateApplicationResult",
+    "ReconciliationEventWorkflow",
     "RecordSetReconciliationResult",
     "SettlementAccountingResult",
     "SettlementApplicationResult",
