@@ -1,6 +1,6 @@
 # ADR-0005: Durable Portfolio Cost Basis Precision
 
-- Status: Proposed
+- Status: Accepted
 - Owners: PMRP maintainers
 - Related milestone: M12
 
@@ -27,7 +27,7 @@ sum to zero, but casting each to `NUMERIC(38,18)` gives 1e-18, 1e-18, and
 -1e-18. The current specs give no policy for these portfolio-derived values.
 Adapter rounding cannot resolve them.
 
-## Proposed Decision
+## Decision
 
 - Keep venue tick, fee, quantity, and payout rounding at the adapter boundary.
   Define portfolio cost allocation separately because it uses accumulated state.
@@ -74,7 +74,7 @@ Adapter rounding cannot resolve them.
 
 ## Consequences and Migration
 
-Approval requires updating the architecture and engineering exception for
+Implementation requires updating the architecture and engineering exception for
 portfolio-derived allocation and adding the carrying-cost field to the
 canonical position and database specifications. A migration must use an
 auditable replay or journal-derived backfill for existing positions. An
