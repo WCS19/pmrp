@@ -1,6 +1,6 @@
 """Append-only persistence for canonical execution fills."""
 
-from decimal import Decimal, InvalidOperation, localcontext
+from decimal import ROUND_HALF_EVEN, Context, Decimal, InvalidOperation
 
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -65,15 +65,14 @@ def _fill_to_row(fill: Fill, *, source_event_id: EventId) -> FillRow:
 
 
 def _exact_database_decimal(value: Decimal, field_name: str) -> Decimal:
-    with localcontext() as context:
-        context.prec = 38
-        try:
-            stored_value = value.quantize(_DATABASE_QUANTUM)
-        except InvalidOperation as exc:
-            raise InvariantViolationError(
-                "fill decimal exceeds database precision",
-                context={"field_name": field_name},
-            ) from exc
+    context = Context(prec=38, rounding=ROUND_HALF_EVEN, traps=[InvalidOperation])
+    try:
+        stored_value = value.quantize(_DATABASE_QUANTUM, context=context)
+    except InvalidOperation as exc:
+        raise InvariantViolationError(
+            "fill decimal exceeds database precision",
+            context={"field_name": field_name},
+        ) from exc
     if stored_value != value:
         raise InvariantViolationError(
             "fill decimal exceeds database scale",
