@@ -7,7 +7,17 @@ from decimal import Decimal
 
 import pytest
 
-from pmrp.portfolio import PortfolioEventUnitOfWork
+from pmrp.clock import FrozenClock
+from pmrp.events import (
+    DeterministicEventIdentifierGenerator,
+    EventFactory,
+    default_event_type_registry,
+)
+from pmrp.portfolio import (
+    PortfolioEventFactory,
+    PortfolioEventUnitOfWork,
+    ReconciliationEventWorkflow,
+)
 from pmrp.schemas.identifiers import AccountId, ContractId, EventId, MarketId, OutcomeId
 from pmrp.schemas.numeric import Money
 from pmrp.schemas.portfolio import (
@@ -15,13 +25,21 @@ from pmrp.schemas.portfolio import (
     CashBalance,
     JournalLine,
     Position,
+    ReconciliationMismatch,
+    ReconciliationResult,
+    ReconciliationStatus,
 )
 from pmrp.storage import SqlAlchemyPortfolioUnitOfWork, UnitOfWorkStateError
 from pmrp.storage.models import (
+    CanonicalEventRow,
     CashBalanceRow,
+    EventIdRow,
     JournalEntryRow,
     JournalLineRow,
+    OutboxMessageRow,
     PositionRow,
+    ReconciliationMismatchRow,
+    ReconciliationRunRow,
 )
 from pmrp.storage.repositories import (
     CanonicalEventRepository,
@@ -145,6 +163,71 @@ async def test_portfolio_unit_of_work_conforms_to_event_workflow_protocol() -> N
         assert isinstance(unit_of_work, PortfolioEventUnitOfWork)
 
 
+@pytest.mark.parametrize("fail_on_flush", [None, 1, 2, 3, 4])
+async def test_reconciliation_workflow_persists_result_and_event_atomically(
+    fail_on_flush: int | None,
+) -> None:
+    session = _FakeSession(fail_on_flush=fail_on_flush)
+    workflow = ReconciliationEventWorkflow(
+        unit_of_work_factory=lambda: SqlAlchemyPortfolioUnitOfWork(
+            session_factory=_SessionFactory(session)
+        )
+    )
+    factory = PortfolioEventFactory(
+        event_factory=EventFactory(
+            clock=FrozenClock(NOW),
+            registry=default_event_type_registry(),
+            identifier_generator=DeterministicEventIdentifierGenerator(),
+        )
+    )
+    result = ReconciliationResult(
+        reconciliation_id="recon_portfolio_uow",
+        exchange="kalshi",
+        account_id=ACCOUNT_ID,
+        started_at=NOW - timedelta(seconds=1),
+        completed_at=NOW,
+        status=ReconciliationStatus.MISMATCH,
+        mismatches=(
+            ReconciliationMismatch(
+                mismatch_id="mismatch_portfolio_uow",
+                category="unknown",
+                severity="critical",
+                requires_manual_review=True,
+            ),
+        ),
+        open_orders_checked=1,
+        positions_checked=1,
+        balances_checked=1,
+        fills_checked=1,
+        trading_gate_released=False,
+    )
+    event = factory.build_reconciliation_event(result)
+
+    if fail_on_flush is None:
+        await workflow.persist(event, initiated_by="operator", reason="scheduled check")
+        run, mismatch, event_id, canonical, outbox = session.added
+        assert isinstance(run, ReconciliationRunRow)
+        assert isinstance(mismatch, ReconciliationMismatchRow)
+        assert isinstance(event_id, EventIdRow)
+        assert isinstance(canonical, CanonicalEventRow)
+        assert isinstance(outbox, OutboxMessageRow)
+        assert run.reconciliation_id == mismatch.reconciliation_id == result.reconciliation_id
+        assert run.initiated_by == "operator"
+        assert run.reason == "scheduled check"
+        assert event_id.event_id == canonical.event_id == outbox.event_id == event.envelope.event_id
+        assert canonical.payload == outbox.payload
+        assert session.flushed == 4
+        assert session.committed == 1
+        assert session.rolled_back == 0
+    else:
+        with pytest.raises(RuntimeError, match="flush failed"):
+            await workflow.persist(event, initiated_by="operator")
+        assert session.flushed == fail_on_flush
+        assert session.committed == 0
+        assert session.rolled_back == 1
+    assert session.closed == 1
+
+
 def _position() -> Position:
     return Position(
         position_id="pos_portfolio_uow",
@@ -230,18 +313,21 @@ class _SessionFactory:
 
 
 class _FakeSession:
-    def __init__(self) -> None:
-        self.added: list[CashBalanceRow | JournalEntryRow | JournalLineRow | PositionRow] = []
+    def __init__(self, *, fail_on_flush: int | None = None) -> None:
+        self.added: list[object] = []
+        self.fail_on_flush = fail_on_flush
         self.flushed = 0
         self.committed = 0
         self.rolled_back = 0
         self.closed = 0
 
-    def add(self, row: CashBalanceRow | JournalEntryRow | JournalLineRow | PositionRow) -> None:
+    def add(self, row: object) -> None:
         self.added.append(row)
 
     async def flush(self) -> None:
         self.flushed += 1
+        if self.flushed == self.fail_on_flush:
+            raise RuntimeError("flush failed")
 
     async def commit(self) -> None:
         self.committed += 1

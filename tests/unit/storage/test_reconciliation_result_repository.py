@@ -101,7 +101,7 @@ async def test_repository_add_inserts_rows_and_flushes_without_commit() -> None:
     assert isinstance(session.added[0], ReconciliationRunRow)
     assert isinstance(session.added[1], ReconciliationMismatchRow)
     assert session.added[0].reason == "scheduled check"
-    assert session.flushed == 1
+    assert session.flushed == 2
     assert session.committed == 0
 
 

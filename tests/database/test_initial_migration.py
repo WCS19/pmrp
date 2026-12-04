@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -15,7 +16,18 @@ from sqlalchemy import bindparam, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from pmrp.storage import create_database_engine, database_config_from_environment
+from pmrp.schemas.identifiers import AccountId
+from pmrp.schemas.portfolio import (
+    ReconciliationMismatch,
+    ReconciliationResult,
+    ReconciliationStatus,
+)
+from pmrp.storage import (
+    create_database_engine,
+    create_session_factory,
+    database_config_from_environment,
+)
+from pmrp.storage.repositories import ReconciliationResultRepository
 
 pytestmark = [pytest.mark.database, pytest.mark.integration]
 
@@ -447,6 +459,7 @@ def test_migrations_upgrade_downgrade_and_reupgrade_empty_database() -> None:
         "high",
     )
     asyncio.run(_assert_reconciliation_constraints())
+    asyncio.run(_assert_reconciliation_repository_inserts_parent_before_mismatches())
     assert asyncio.run(_replay_simulation_state()) == (
         True,
         ("replay_session_id",),
@@ -5425,6 +5438,41 @@ async def _assert_reconciliation_constraints() -> None:
         )
         """
     )
+
+
+async def _assert_reconciliation_repository_inserts_parent_before_mismatches() -> None:
+    engine = create_database_engine(
+        database_config_from_environment(os.environ, fallback_url=None),
+    )
+    completed_at = datetime(2026, 7, 29, 12, tzinfo=UTC)
+    result = ReconciliationResult(
+        reconciliation_id="recon_repository_fk_test",
+        exchange="kalshi",
+        account_id=AccountId("acct_repository_fk_test"),
+        started_at=completed_at - timedelta(seconds=1),
+        completed_at=completed_at,
+        status=ReconciliationStatus.MISMATCH,
+        mismatches=(
+            ReconciliationMismatch(
+                mismatch_id="mismatch_repository_fk_test",
+                category="balance",
+                severity="high",
+                requires_manual_review=True,
+            ),
+        ),
+        open_orders_checked=0,
+        positions_checked=0,
+        balances_checked=1,
+        fills_checked=0,
+        trading_gate_released=False,
+    )
+    try:
+        async with create_session_factory(engine)() as session:
+            repository = ReconciliationResultRepository(session)
+            await repository.add(result, initiated_by="operator")
+            assert await repository.get(result.reconciliation_id) == result
+    finally:
+        await engine.dispose()
 
 
 async def _replay_simulation_state() -> tuple[

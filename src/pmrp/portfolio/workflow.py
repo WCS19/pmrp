@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from types import TracebackType
 from typing import Protocol, Self, runtime_checkable
 
-from pmrp.portfolio.events import PortfolioCanonicalEvent
+from pmrp.portfolio.events import PortfolioCanonicalEvent, PortfolioReconciliationEvent
 from pmrp.schemas.events import (
     CashBalanceChangedEvent,
     PnlUpdatedEvent,
@@ -15,6 +15,7 @@ from pmrp.schemas.events import (
     PortfolioReconciledEvent,
     PositionChangedEvent,
 )
+from pmrp.schemas.portfolio import ReconciliationResult
 
 _PORTFOLIO_EVENT_TYPES = (
     CashBalanceChangedEvent,
@@ -66,6 +67,55 @@ class PortfolioEventUnitOfWork(Protocol):
 
 
 type PortfolioEventUnitOfWorkFactory = Callable[[], PortfolioEventUnitOfWork]
+
+
+class ReconciliationResultStore(Protocol):
+    """Persistence boundary for completed reconciliation results."""
+
+    async def add(
+        self,
+        result: ReconciliationResult,
+        *,
+        initiated_by: str,
+        reason: str | None = None,
+    ) -> None:
+        """Persist the result and its mismatches without committing."""
+        ...
+
+
+class ReconciliationEventUnitOfWork(PortfolioEventUnitOfWork, Protocol):
+    """Transaction boundary shared by reconciliation results and their events."""
+
+    @property
+    def reconciliation_results(self) -> ReconciliationResultStore:
+        """Return the active reconciliation result store."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class ReconciliationEventWorkflow:
+    """Persist a reconciliation result and its event in one transaction."""
+
+    unit_of_work_factory: Callable[[], ReconciliationEventUnitOfWork]
+
+    async def persist(
+        self,
+        event: PortfolioReconciliationEvent,
+        *,
+        initiated_by: str,
+        reason: str | None = None,
+    ) -> None:
+        """Store the completed result from the event and enqueue publication."""
+
+        if not isinstance(event, (PortfolioReconciledEvent, PortfolioMismatchDetectedEvent)):
+            raise TypeError("reconciliation workflow requires a portfolio reconciliation event")
+        async with self.unit_of_work_factory() as unit_of_work:
+            await unit_of_work.reconciliation_results.add(
+                event.result, initiated_by=initiated_by, reason=reason
+            )
+            await unit_of_work.canonical_events.add_events((event,))
+            await unit_of_work.outbox_messages.add_events((event,))
+            await unit_of_work.commit()
 
 
 @dataclass(frozen=True, slots=True)
