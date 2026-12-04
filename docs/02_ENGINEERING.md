@@ -1080,6 +1080,10 @@ Define explicit quantization and rounding functions.
 
 Rounding rules are exchange-specific and must be applied at adapter boundaries.
 
+Portfolio-derived cost allocations are a separate calculation and follow the
+explicit ledger and reporting increments in
+[ADR-0005](adr/0005-portfolio-cost-basis-precision.md).
+
 Examples:
 
 - tick-size rounding

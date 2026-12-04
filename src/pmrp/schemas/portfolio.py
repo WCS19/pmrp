@@ -74,6 +74,34 @@ class Position(CanonicalModel):
         return self
 
 
+class PositionV2(Position):
+    """Position with authoritative remaining carrying cost for durable accounting."""
+
+    carrying_cost: Money
+
+    @model_validator(mode="after")
+    def validate_carrying_cost(self) -> Self:
+        currency = self.carrying_cost.currency
+        if any(
+            amount.currency != currency
+            for amount in (
+                self.realized_pnl,
+                self.unrealized_pnl,
+                self.fees_paid,
+                self.rebates_received,
+            )
+        ):
+            raise ValueError("position carrying cost must use the position currency")
+        if self.carrying_cost.amount < Decimal("0"):
+            raise ValueError("position carrying cost must be nonnegative")
+        if self.quantity == Decimal("0"):
+            if self.carrying_cost.amount != Decimal("0") or self.average_entry_price is not None:
+                raise ValueError("flat position must have zero carrying cost and no average price")
+        elif self.average_entry_price is None:
+            raise ValueError("open position requires an average price")
+        return self
+
+
 class PositionLot(CanonicalModel):
     lot_id: str = Field(min_length=1, max_length=_PORTFOLIO_ID_MAX_LENGTH)
     position_id: PositionId

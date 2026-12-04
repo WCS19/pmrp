@@ -1697,6 +1697,13 @@ Position sign convention:
 If an exchange does not support short contracts directly, the canonical model
 still represents economic direction consistently.
 
+Position v2 extends the v1 shape with required `carrying_cost: Money`. It
+records the nonnegative remaining basis in the position currency regardless
+of direction. A flat position has zero carrying cost and no average price.
+An open position has a reporting average derived from carrying cost as defined
+by [ADR-0005](adr/0005-portfolio-cost-basis-precision.md). Historical v1
+positions retain their original schema and serialization.
+
 
 # 47. Position Lot Schema
 
@@ -3727,6 +3734,7 @@ The initial registry should include at least:
 - Order v1
 - Fill v1
 - Position v1
+- Position v2
 - CashBalance v1
 - RiskDecision v1
 - RiskBreach v1
