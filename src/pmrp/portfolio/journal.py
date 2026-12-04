@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from typing import Final
 
+from pmrp.portfolio.carrying_cost import ledger_arithmetic_context, require_ledger_amount
 from pmrp.portfolio.errors import PortfolioProjectionError
 from pmrp.portfolio.positions import PositionProjectionResult
 from pmrp.schemas.enums import Side
 from pmrp.schemas.identifiers import EventId
 from pmrp.schemas.numeric import Money
 from pmrp.schemas.orders import Fill
-from pmrp.schemas.portfolio import AccountingJournalEntry, JournalLine
+from pmrp.schemas.portfolio import AccountingJournalEntry, JournalLine, Position, PositionV2
 from pmrp.schemas.serialization import canonical_sha256
 
 ACCOUNT_CASH: Final = "cash"
@@ -31,7 +33,7 @@ _NEGATIVE_ONE = Decimal("-1")
 def build_fill_journal_entry(
     *,
     fill: Fill,
-    projection: PositionProjectionResult,
+    projection: PositionProjectionResult[Position | PositionV2],
     source_event_id: EventId,
     created_at: datetime,
 ) -> AccountingJournalEntry:
@@ -41,6 +43,22 @@ def build_fill_journal_entry(
     the economic PnL amount can balance against cash and position-cost movement.
     """
 
+    uses_ledger_basis = isinstance(projection.position, PositionV2)
+    context = localcontext(ledger_arithmetic_context()) if uses_ledger_basis else nullcontext()
+    with context:
+        entry = _build_fill_journal_entry(fill, projection, source_event_id, created_at)
+        if uses_ledger_basis:
+            for line in entry.lines:
+                require_ledger_amount(line.amount, "journal line amount")
+    return entry
+
+
+def _build_fill_journal_entry(
+    fill: Fill,
+    projection: PositionProjectionResult[Position | PositionV2],
+    source_event_id: EventId,
+    created_at: datetime,
+) -> AccountingJournalEntry:
     _validate_projection_for_fill(fill, projection)
     currency = projection.trade_notional.currency
     fill_direction = _fill_direction(fill)
@@ -143,7 +161,9 @@ def derive_fill_journal_entry_id(fill: Fill) -> str:
     return f"journal_fill_{digest[:32]}"
 
 
-def _validate_projection_for_fill(fill: Fill, projection: PositionProjectionResult) -> None:
+def _validate_projection_for_fill(
+    fill: Fill, projection: PositionProjectionResult[Position | PositionV2]
+) -> None:
     expected_trade_notional = fill.quantity * fill.price
     currency = projection.trade_notional.currency
 

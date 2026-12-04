@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, Inexact, localcontext
 
 import pytest
 
@@ -16,6 +16,7 @@ from pmrp.portfolio import (
     FILL_REFERENCE_TYPE,
     PortfolioProjectionError,
     apply_fill_to_position,
+    apply_fill_to_position_v2,
     build_fill_journal_entry,
     derive_fill_journal_entry_id,
 )
@@ -31,6 +32,27 @@ OCCURRED_AT = datetime(2026, 9, 25, 14, 0, tzinfo=UTC)
 RECEIVED_AT = datetime(2026, 9, 25, 14, 0, 1, tzinfo=UTC)
 CREATED_AT = datetime(2026, 9, 25, 14, 0, 2, tzinfo=UTC)
 SOURCE_EVENT_ID = EventId("evt_fill_event_001")
+
+
+def test_v2_journal_retains_partial_basis_and_pnl_under_caller_traps() -> None:
+    first = apply_fill_to_position_v2(None, _fill(price="0.30", quantity="1"), currency="USD")
+    second = apply_fill_to_position_v2(
+        first.position, _fill(price="0.20", quantity="2"), currency="USD"
+    )
+    fill = _fill(side=Side.SELL, price="0.50", quantity="1")
+    projection = apply_fill_to_position_v2(second.position, fill, currency="USD")
+    with localcontext() as context:
+        context.prec = 2
+        context.traps[Inexact] = True
+        journal = build_fill_journal_entry(
+            fill=fill, projection=projection, source_event_id=SOURCE_EVENT_ID, created_at=CREATED_AT
+        )
+
+    amounts = {line.account_code: line.amount for line in journal.lines}
+    assert amounts[ACCOUNT_CASH] == Decimal("0.50")
+    assert amounts[ACCOUNT_POSITION_COST] == Decimal("-0.233333333333333333")
+    assert amounts[ACCOUNT_REALIZED_TRADING_PNL] == Decimal("-0.266666666666666667")
+    assert sum(amounts.values()) == 0
 
 
 def test_build_fill_journal_entry_balances_first_buy_with_fee_and_rebate() -> None:

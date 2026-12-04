@@ -1,6 +1,6 @@
 """Exact allocation of ledger-scale carrying cost under ADR-0005."""
 
-from decimal import ROUND_HALF_EVEN, Context, Decimal, InvalidOperation
+from decimal import ROUND_HALF_EVEN, Context, Decimal, Inexact, InvalidOperation
 
 from pmrp.portfolio.errors import PortfolioProjectionError
 
@@ -8,6 +8,21 @@ _SCALE = 18
 _UNITS_PER_CURRENCY: int = 10**_SCALE
 _MAX_UNITS = 10**38 - 1
 _QUANTUM = Decimal("1e-18")
+
+
+def ledger_arithmetic_context() -> Context:
+    """Isolate exact arithmetic on products of up to two ledger amounts."""
+
+    return Context(
+        prec=80,
+        rounding=ROUND_HALF_EVEN,
+        Emin=-80,
+        Emax=80,
+        capitals=1,
+        clamp=0,
+        flags=[],
+        traps=[Inexact, InvalidOperation],
+    )
 
 
 def split_carrying_cost(
