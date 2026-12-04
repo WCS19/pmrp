@@ -4,18 +4,24 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_EVEN, Context, Decimal, Inexact, InvalidOperation, localcontext
 from typing import Final
 
+from pmrp.portfolio.carrying_cost import (
+    reporting_average,
+    require_ledger_amount,
+    split_carrying_cost,
+)
 from pmrp.portfolio.errors import PortfolioProjectionError
 from pmrp.schemas.enums import Side
 from pmrp.schemas.identifiers import PositionId
 from pmrp.schemas.numeric import Money, validate_currency
 from pmrp.schemas.orders import Fill
-from pmrp.schemas.portfolio import Position
+from pmrp.schemas.portfolio import Position, PositionV2
 from pmrp.schemas.serialization import canonical_sha256
 
 WEIGHTED_AVERAGE_COST_METHOD: Final = "weighted_average_cost_v1"
+LEDGER_WEIGHTED_AVERAGE_COST_METHOD: Final = "weighted_average_cost_v2"
 UNREALIZED_PNL_POLICY: Final = "reset_to_zero_pending_mark_v1"
 
 _ZERO = Decimal("0")
@@ -24,10 +30,10 @@ _NEGATIVE_ONE = Decimal("-1")
 
 
 @dataclass(frozen=True, slots=True)
-class PositionProjectionResult:
+class PositionProjectionResult[PositionT: Position | PositionV2 = Position]:
     """Result of applying one fill to one canonical position projection."""
 
-    position: Position
+    position: PositionT
     realized_trading_pnl: Money
     fee: Money
     rebate: Money
@@ -175,6 +181,129 @@ def apply_fill_to_position(
     )
 
 
+def apply_fill_to_position_v2(
+    position: PositionV2 | None,
+    fill: Fill,
+    *,
+    currency: str,
+    position_id: PositionId | None = None,
+) -> PositionProjectionResult[PositionV2]:
+    """Project a fill using the verified remaining cost and exact ledger cash legs."""
+
+    if position is not None and not isinstance(position, PositionV2):
+        raise PortfolioProjectionError("v2 fill projection requires a verified carrying cost")
+    currency = validate_currency(currency)
+    fee = _fill_money(fill.fee, currency=currency, field_name="fee")
+    rebate = _fill_money(fill.rebate, currency=currency, field_name="rebate")
+    existing_quantity = position.quantity if position is not None else _ZERO
+    existing_basis = position.carrying_cost.amount if position is not None else _ZERO
+    existing_realized = position.realized_pnl.amount if position is not None else _ZERO
+    existing_fees = position.fees_paid.amount if position is not None else _ZERO
+    existing_rebates = position.rebates_received.amount if position is not None else _ZERO
+    for amount, label in (
+        (fill.quantity, "fill quantity"),
+        (fill.price, "fill price"),
+        (fee.amount, "fee"),
+        (rebate.amount, "rebate"),
+        (existing_quantity, "position quantity"),
+        (existing_basis, "carrying cost"),
+        (existing_realized, "realized PnL"),
+        (existing_fees, "fees paid"),
+        (existing_rebates, "rebates received"),
+    ):
+        require_ledger_amount(amount, label)
+    if position is not None:
+        _validate_existing_position(position, fill, currency=currency, position_id=position_id)
+        _validate_fill_order(existing_last_updated_at=position.last_updated_at, fill=fill)
+
+    # Both factors have at most 38 digits, so products can be computed exactly.
+    context = Context(
+        prec=80,
+        rounding=ROUND_HALF_EVEN,
+        Emin=-80,
+        Emax=80,
+        capitals=1,
+        clamp=0,
+        flags=[],
+        traps=[Inexact, InvalidOperation],
+    )
+    with localcontext(context):
+        fill_quantity = _signed_fill_quantity(fill)
+        quantity = existing_quantity + fill_quantity
+        closed_quantity = _ZERO
+        if existing_quantity and not _same_direction(existing_quantity, fill_quantity):
+            closed_quantity = min(abs(existing_quantity), fill.quantity)
+        opened_quantity = fill.quantity - closed_quantity
+        closed_basis, remaining_basis = (_ZERO, existing_basis)
+        if closed_quantity:
+            closed_basis, remaining_basis = split_carrying_cost(
+                existing_basis,
+                open_quantity=abs(existing_quantity),
+                closed_quantity=closed_quantity,
+            )
+        closed_value = closed_quantity * fill.price
+        opened_value = opened_quantity * fill.price
+        realized = (
+            (closed_value - closed_basis) * _sign(existing_quantity) if closed_quantity else _ZERO
+        )
+        basis = remaining_basis + opened_value
+        realized_total = existing_realized + realized
+        fees_total = existing_fees + fee.amount
+        rebates_total = existing_rebates + rebate.amount
+        for amount, label in (
+            (quantity, "projected quantity"),
+            (closed_value, "closing cash leg"),
+            (opened_value, "opening cash leg"),
+            (closed_value + opened_value, "fill notional"),
+            (realized, "realized PnL increment"),
+            (realized_total, "cumulative realized PnL"),
+            (fees_total, "cumulative fees"),
+            (rebates_total, "cumulative rebates"),
+        ):
+            require_ledger_amount(amount, label)
+        average = reporting_average(basis, open_quantity=abs(quantity))
+        trade_notional = closed_value + opened_value
+
+    previous_opened_at = position.opened_at if position is not None else None
+    return PositionProjectionResult(
+        position=PositionV2(
+            position_id=position.position_id
+            if position
+            else position_id or derive_position_id(fill),
+            exchange=fill.exchange,
+            account_id=fill.account_id,
+            market_id=fill.market_id,
+            contract_id=fill.contract_id,
+            outcome_id=fill.outcome_id,
+            quantity=quantity,
+            average_entry_price=average,
+            carrying_cost=Money(amount=basis, currency=currency),
+            realized_pnl=Money(amount=realized_total, currency=currency),
+            unrealized_pnl=_zero_money(currency),
+            fees_paid=Money(amount=fees_total, currency=currency),
+            rebates_received=Money(amount=rebates_total, currency=currency),
+            opened_at=_project_opened_at(
+                existing_quantity=existing_quantity,
+                projected_quantity=quantity,
+                existing_opened_at=previous_opened_at,
+                fill=fill,
+            ),
+            last_updated_at=fill.exchange_occurred_at,
+            aggregate_version=position.aggregate_version + 1 if position else 1,
+        ),
+        realized_trading_pnl=Money(amount=realized, currency=currency),
+        fee=fee,
+        rebate=rebate,
+        trade_notional=Money(amount=trade_notional, currency=currency),
+        closed_quantity=closed_quantity,
+        opened_quantity=opened_quantity,
+        closed_cost_basis=Money(amount=closed_basis, currency=currency),
+        closed_trade_value=Money(amount=closed_value, currency=currency),
+        opened_notional=Money(amount=opened_value, currency=currency),
+        accounting_method=LEDGER_WEIGHTED_AVERAGE_COST_METHOD,
+    )
+
+
 def derive_position_id(fill: Fill) -> PositionId:
     """Derive a stable position identifier from the account and contract identity."""
 
@@ -292,7 +421,7 @@ def _fill_money(
 
 
 def _validate_existing_position(
-    position: Position,
+    position: Position | PositionV2,
     fill: Fill,
     *,
     currency: str,

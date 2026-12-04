@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, Inexact, localcontext
 
 import pytest
 
 from pmrp.portfolio import (
+    LEDGER_WEIGHTED_AVERAGE_COST_METHOD,
     UNREALIZED_PNL_POLICY,
     WEIGHTED_AVERAGE_COST_METHOD,
     PortfolioProjectionError,
     apply_fill_to_position,
+    apply_fill_to_position_v2,
     derive_position_id,
 )
 from pmrp.schemas.enums import LiquidityRole, Side
@@ -51,6 +53,66 @@ def test_first_buy_fill_opens_long_position() -> None:
     assert result.closed_cost_basis == _money("0")
     assert result.closed_trade_value == _money("0")
     assert result.opened_notional == _money("4.00")
+
+
+@pytest.mark.parametrize(
+    ("entry_side", "exit_side", "realized"),
+    [(Side.BUY, Side.SELL, "0.80"), (Side.SELL, Side.BUY, "-0.80")],
+)
+def test_v2_full_close_consumes_basis_through_a_partial_close(
+    entry_side: Side, exit_side: Side, realized: str
+) -> None:
+    with localcontext() as context:
+        context.prec = 2
+        context.traps[Inexact] = True
+        first = apply_fill_to_position_v2(
+            None, _fill(side=entry_side, price="0.30", quantity="1"), currency="USD"
+        )
+        second = apply_fill_to_position_v2(
+            first.position, _fill(side=entry_side, price="0.20", quantity="2"), currency="USD"
+        )
+        partial = apply_fill_to_position_v2(
+            second.position, _fill(side=exit_side, price="0.50", quantity="1"), currency="USD"
+        )
+        final = apply_fill_to_position_v2(
+            partial.position, _fill(side=exit_side, price="0.50", quantity="2"), currency="USD"
+        )
+
+    assert second.accounting_method == LEDGER_WEIGHTED_AVERAGE_COST_METHOD
+    assert second.position.carrying_cost == _money("0.70")
+    assert second.position.average_entry_price == Decimal("0.233333333333333333")
+    assert partial.closed_cost_basis.amount + final.closed_cost_basis.amount == Decimal("0.70")
+    assert final.position.quantity == 0
+    assert final.position.carrying_cost == _money("0")
+    assert final.position.average_entry_price is None
+    assert final.position.realized_pnl == _money(realized)
+
+
+def test_v2_reversal_retains_only_new_leg_basis() -> None:
+    opened = apply_fill_to_position_v2(None, _fill(price="0.30", quantity="2"), currency="USD")
+    reversed_position = apply_fill_to_position_v2(
+        opened.position,
+        _fill(side=Side.SELL, price="0.50", quantity="3", fee=_money("0.01")),
+        currency="USD",
+    )
+    assert reversed_position.closed_cost_basis == _money("0.60")
+    assert reversed_position.position.quantity == Decimal("-1")
+    assert reversed_position.position.carrying_cost == _money("0.50")
+    assert reversed_position.position.fees_paid == _money("0.01")
+
+
+def test_v2_rejects_reversal_when_only_the_aggregate_cash_is_representable() -> None:
+    opened = apply_fill_to_position_v2(None, _fill(price="1", quantity="1e-18"), currency="USD")
+    with pytest.raises(PortfolioProjectionError, match="closing cash leg exceeds ledger scale"):
+        apply_fill_to_position_v2(
+            opened.position, _fill(side=Side.SELL, price="0.50", quantity="2e-18"), currency="USD"
+        )
+
+
+def test_v2_rejects_unverified_legacy_position() -> None:
+    legacy = apply_fill_to_position(None, _fill(), currency="USD").position
+    with pytest.raises(PortfolioProjectionError, match="verified carrying cost"):
+        apply_fill_to_position_v2(legacy, _fill(), currency="USD")  # type: ignore[arg-type]
 
 
 def test_derived_position_id_is_stable_for_same_account_contract_identity() -> None:

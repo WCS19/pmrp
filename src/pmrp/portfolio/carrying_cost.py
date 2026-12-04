@@ -41,6 +41,12 @@ def reporting_average(carrying_cost: Decimal, *, open_quantity: Decimal) -> Deci
     return _ledger_decimal(units)
 
 
+def require_ledger_amount(value: Decimal, field_name: str) -> None:
+    """Reject a signed amount that cannot fit the ledger without rounding."""
+
+    _ledger_units(value.copy_abs(), field_name)
+
+
 def _ledger_units(value: Decimal, field_name: str) -> int:
     if not isinstance(value, Decimal) or not value.is_finite() or value < 0:
         raise PortfolioProjectionError(f"{field_name} must be a finite nonnegative Decimal")
