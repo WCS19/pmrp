@@ -16,7 +16,9 @@ from sqlalchemy import bindparam, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from pmrp.schemas.identifiers import AccountId
+from pmrp.schemas.enums import LiquidityRole, Side
+from pmrp.schemas.identifiers import AccountId, FillId
+from pmrp.schemas.orders import Fill
 from pmrp.schemas.portfolio import (
     ReconciliationMismatch,
     ReconciliationResult,
@@ -27,7 +29,8 @@ from pmrp.storage import (
     create_session_factory,
     database_config_from_environment,
 )
-from pmrp.storage.repositories import ReconciliationResultRepository
+from pmrp.storage.errors import DuplicateRecordError
+from pmrp.storage.repositories import FillIdRepository, ReconciliationResultRepository
 
 pytestmark = [pytest.mark.database, pytest.mark.integration]
 
@@ -309,6 +312,7 @@ def test_migrations_upgrade_downgrade_and_reupgrade_empty_database() -> None:
         True,
     )
     asyncio.run(_assert_fills_registry_constraints())
+    asyncio.run(_assert_fill_id_repository_claims())
     assert asyncio.run(_portfolio_storage_state()) == (
         True,
         ("position_id",),
@@ -3680,6 +3684,55 @@ async def _assert_fills_registry_constraints() -> None:
         )
         """
     )
+
+
+async def _assert_fill_id_repository_claims() -> None:
+    engine = create_database_engine(
+        database_config_from_environment(os.environ, fallback_url=None),
+    )
+    occurred_at = datetime(2026, 7, 29, 12, tzinfo=UTC)
+    fill = Fill(
+        fill_id=FillId("fill_repository_claim"),
+        exchange_fill_id="exchange_fill_repository_claim",
+        order_id="ord_repository_claim",
+        client_order_id="client_repository_claim",
+        exchange="kalshi",
+        account_id=AccountId("acct_repository_claim"),
+        market_id="mkt_repository_claim",
+        contract_id="ctr_repository_claim",
+        outcome_id="out_yes",
+        side=Side.BUY,
+        price=Decimal("0.45"),
+        quantity=Decimal("2"),
+        liquidity_role=LiquidityRole.UNKNOWN,
+        exchange_occurred_at=occurred_at,
+        received_at=occurred_at,
+    )
+    session_factory = create_session_factory(engine)
+    try:
+        async with session_factory() as session:
+            assert await FillIdRepository(session).claim(fill)
+            await session.rollback()
+
+            repository = FillIdRepository(session)
+            assert await repository.claim(fill)
+            await session.commit()
+
+        async with session_factory() as session:
+            repository = FillIdRepository(session)
+            assert not await repository.claim(fill)
+            other_account = fill.model_copy(
+                update={
+                    "account_id": AccountId("acct_repository_other"),
+                    "fill_id": FillId("fill_repository_other"),
+                }
+            )
+            assert await repository.claim(other_account)
+            collision = fill.model_copy(update={"exchange_fill_id": "exchange_fill_collision"})
+            with pytest.raises(DuplicateRecordError):
+                await repository.claim(collision)
+    finally:
+        await engine.dispose()
 
 
 async def _portfolio_storage_state() -> tuple[
