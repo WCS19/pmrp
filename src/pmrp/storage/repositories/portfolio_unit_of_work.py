@@ -8,6 +8,7 @@ from typing import Literal, Self
 from pmrp.storage.errors import UnitOfWorkStateError
 from pmrp.storage.repositories.canonical_events import CanonicalEventRepository
 from pmrp.storage.repositories.cash_balances import CashBalanceRepository
+from pmrp.storage.repositories.fills import FillRepository
 from pmrp.storage.repositories.journal_entries import JournalEntryRepository
 from pmrp.storage.repositories.outbox import OutboxMessageRepository
 from pmrp.storage.repositories.pnl_attributions import PnlAttributionRepository
@@ -25,6 +26,7 @@ class SqlAlchemyPortfolioUnitOfWork:
         self._unit_of_work = SqlAlchemyUnitOfWork(session_factory=session_factory)
         self._canonical_events: CanonicalEventRepository | None = None
         self._cash_balances: CashBalanceRepository | None = None
+        self._fills: FillRepository | None = None
         self._journal_entries: JournalEntryRepository | None = None
         self._outbox_messages: OutboxMessageRepository | None = None
         self._pnl_attributions: PnlAttributionRepository | None = None
@@ -37,6 +39,7 @@ class SqlAlchemyPortfolioUnitOfWork:
         session = self._unit_of_work.session
         self._canonical_events = CanonicalEventRepository(session)
         self._cash_balances = CashBalanceRepository(session)
+        self._fills = FillRepository(session)
         self._journal_entries = JournalEntryRepository(session)
         self._outbox_messages = OutboxMessageRepository(session)
         self._pnl_attributions = PnlAttributionRepository(session)
@@ -57,6 +60,7 @@ class SqlAlchemyPortfolioUnitOfWork:
         finally:
             self._canonical_events = None
             self._cash_balances = None
+            self._fills = None
             self._journal_entries = None
             self._outbox_messages = None
             self._pnl_attributions = None
@@ -81,6 +85,15 @@ class SqlAlchemyPortfolioUnitOfWork:
             raise UnitOfWorkStateError("portfolio unit of work is not active")
         _ = self._unit_of_work.session
         return self._cash_balances
+
+    @property
+    def fills(self) -> FillRepository:
+        """Return the active canonical fill repository."""
+
+        if self._fills is None:
+            raise UnitOfWorkStateError("portfolio unit of work is not active")
+        _ = self._unit_of_work.session
+        return self._fills
 
     @property
     def journal_entries(self) -> JournalEntryRepository:
