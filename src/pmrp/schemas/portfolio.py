@@ -29,7 +29,7 @@ _PORTFOLIO_ID_MAX_LENGTH = 128
 _PORTFOLIO_TEXT_MAX_LENGTH = 1024
 
 
-class Position(CanonicalModel):
+class _PositionFields(CanonicalModel):
     position_id: PositionId
 
     exchange: str = Field(min_length=1, max_length=64)
@@ -74,7 +74,11 @@ class Position(CanonicalModel):
         return self
 
 
-class PositionV2(Position):
+class Position(_PositionFields):
+    pass
+
+
+class PositionV2(_PositionFields):
     """Position with authoritative remaining carrying cost for durable accounting."""
 
     carrying_cost: Money

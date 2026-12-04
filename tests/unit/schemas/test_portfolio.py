@@ -63,6 +63,8 @@ def test_position_v2_registers_carrying_cost_without_changing_v1() -> None:
     assert PositionV2.model_validate_json(canonical_json(current)) == current
     with pytest.raises(ValidationError):
         PositionV2.model_validate(_position_payload())
+    with pytest.raises(ValidationError, match="Position"):
+        PortfolioSnapshot.model_validate(_portfolio_snapshot_payload(positions=(current,)))
 
 
 @pytest.mark.parametrize(
