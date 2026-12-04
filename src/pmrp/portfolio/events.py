@@ -60,6 +60,7 @@ class PortfolioEventFactory:
         return PositionChangedEvent(
             envelope=self.event_factory.create_envelope(
                 event_type=PORTFOLIO_POSITION_CHANGED_EVENT_TYPE,
+                schema_version=1,
                 producer=self.producer,
                 occurred_at=current_position.last_updated_at,
                 exchange=current_position.exchange,

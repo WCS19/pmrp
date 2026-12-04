@@ -12,6 +12,8 @@ from pmrp.clock import FrozenClock
 from pmrp.events import (
     DeterministicEventIdentifierGenerator,
     EventFactory,
+    EventTypeRegistration,
+    EventTypeRegistry,
     default_event_type_registry,
 )
 from pmrp.portfolio import PortfolioEventFactory
@@ -79,6 +81,26 @@ def test_portfolio_event_factory_builds_position_changed_event_with_lineage() ->
     assert event.previous_position == previous_position
     assert event.current_position == current_position
     assert event.source_fill_id == "fill_portfolio_event"
+
+
+def test_position_v1_builder_requests_v1_even_if_registry_defaults_to_v2() -> None:
+    registry = EventTypeRegistry(
+        (
+            EventTypeRegistration(
+                PORTFOLIO_POSITION_CHANGED_EVENT_TYPE, "position_changed_event", 2
+            ),
+            EventTypeRegistration(
+                PORTFOLIO_POSITION_CHANGED_EVENT_TYPE, "position_changed_event", 1
+            ),
+        )
+    )
+    factory = PortfolioEventFactory(EventFactory(clock=FrozenClock(NOW), registry=registry))
+
+    assert registry.schema_version_for(PORTFOLIO_POSITION_CHANGED_EVENT_TYPE) == 2
+    assert (
+        factory.build_position_changed_event(current_position=_position()).envelope.schema_version
+        == 1
+    )
 
 
 def test_portfolio_event_factory_preserves_position_v2_basis_and_lineage() -> None:
