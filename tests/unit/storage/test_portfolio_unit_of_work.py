@@ -44,6 +44,7 @@ from pmrp.storage.models import (
 from pmrp.storage.repositories import (
     CanonicalEventRepository,
     CashBalanceRepository,
+    FillRepository,
     JournalEntryRepository,
     OutboxMessageRepository,
     PnlAttributionRepository,
@@ -67,6 +68,7 @@ SOURCE_EVENT_ID = EventId("evt_portfolio_uow")
     [
         "canonical_events",
         "cash_balances",
+        "fills",
         "journal_entries",
         "outbox_messages",
         "pnl_attributions",
@@ -91,6 +93,7 @@ async def test_portfolio_unit_of_work_exposes_repositories_during_active_transac
     ) as unit_of_work:
         assert isinstance(unit_of_work.canonical_events, CanonicalEventRepository)
         assert isinstance(unit_of_work.cash_balances, CashBalanceRepository)
+        assert isinstance(unit_of_work.fills, FillRepository)
         assert isinstance(unit_of_work.journal_entries, JournalEntryRepository)
         assert isinstance(unit_of_work.outbox_messages, OutboxMessageRepository)
         assert isinstance(unit_of_work.pnl_attributions, PnlAttributionRepository)
@@ -293,6 +296,7 @@ def _assert_repositories_reject_after_finished(
     for repository_attribute in (
         "canonical_events",
         "cash_balances",
+        "fills",
         "journal_entries",
         "outbox_messages",
         "pnl_attributions",

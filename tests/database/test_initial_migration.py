@@ -26,6 +26,7 @@ from pmrp.schemas.portfolio import (
     ReconciliationStatus,
 )
 from pmrp.storage import (
+    SqlAlchemyPortfolioUnitOfWork,
     create_database_engine,
     create_session_factory,
     database_config_from_environment,
@@ -3739,8 +3740,8 @@ async def _assert_fill_repository_appends_once() -> None:
     }
     session_factory = create_session_factory(engine)
     try:
-        async with session_factory() as session:
-            repository = FillRepository(session)
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit_of_work:
+            repository = unit_of_work.fills
             assert await repository.get_by_exchange_key(**key) is None
             too_precise = fill.model_copy(update={"price": Decimal("0.4500000000000000001")})
             with pytest.raises(InvariantViolationError, match="exceeds database scale"):
@@ -3754,10 +3755,11 @@ async def _assert_fill_repository_appends_once() -> None:
             )
             with pytest.raises(StorageError):
                 await repository.add_once(out_of_partition, source_event_id=event_id)
-            await session.rollback()
+            await unit_of_work.rollback()
 
-            assert await repository.add_once(fill, source_event_id=event_id)
-            await session.commit()
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit_of_work:
+            assert await unit_of_work.fills.add_once(fill, source_event_id=event_id)
+            await unit_of_work.commit()
 
         async with session_factory() as session:
             repository = FillRepository(session)
