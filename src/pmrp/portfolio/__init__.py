@@ -31,6 +31,7 @@ from pmrp.portfolio.fees import (
     derive_fee_journal_entry_id,
     derive_rebate_journal_entry_id,
 )
+from pmrp.portfolio.fill_accounting import FillAccountingResult, FillAccountingWorkflow
 from pmrp.portfolio.journal import (
     ACCOUNT_CASH,
     ACCOUNT_FEES_PAID,
@@ -136,6 +137,8 @@ __all__ = [
     "CashBalanceProjectionResult",
     "CashTransferApplicationResult",
     "FeeApplicationResult",
+    "FillAccountingResult",
+    "FillAccountingWorkflow",
     "FillApplicationResult",
     "FillBatchApplicationResult",
     "PortfolioCanonicalEvent",

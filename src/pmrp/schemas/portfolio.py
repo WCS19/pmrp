@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable
-from decimal import Decimal
+from decimal import MAX_EMAX, MIN_EMIN, ROUND_HALF_EVEN, Context, Decimal, DecimalException, Inexact
 from enum import StrEnum
 from typing import Self
 
@@ -165,8 +165,23 @@ class CashBalance(CanonicalModel):
 
     @model_validator(mode="after")
     def validate_balance_identity(self) -> Self:
-        if self.available + self.reserved != self.total:
-            msg = "available plus reserved must equal total"
+        msg = "available plus reserved must equal total"
+        # An exact sum equal to total must fit in total's own coefficient precision.
+        context = Context(
+            prec=len(self.total.as_tuple().digits),
+            rounding=ROUND_HALF_EVEN,
+            Emin=MIN_EMIN,
+            Emax=MAX_EMAX,
+            capitals=1,
+            clamp=0,
+            flags=[],
+            traps=[Inexact],
+        )
+        try:
+            total = context.add(self.available, self.reserved)
+        except DecimalException as exc:
+            raise ValueError(msg) from exc
+        if total != self.total:
             raise ValueError(msg)
         return self
 

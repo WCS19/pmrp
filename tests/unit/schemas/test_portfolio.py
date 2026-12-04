@@ -141,6 +141,13 @@ def _portfolio_snapshot_payload(**overrides: object) -> dict[str, object]:
     return payload
 
 
+def test_cash_balance_identity_rejects_a_single_quantum_discrepancy() -> None:
+    with pytest.raises(ValidationError, match="available plus reserved must equal total"):
+        CashBalance.model_validate(
+            _cash_balance_payload(available="1e19", reserved="1e-18", total="1e19")
+        )
+
+
 def _journal_line_payload(**overrides: object) -> dict[str, object]:
     payload: dict[str, object] = {
         "account_code": "cash",
