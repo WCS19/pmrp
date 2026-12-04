@@ -29,7 +29,7 @@ _PORTFOLIO_ID_MAX_LENGTH = 128
 _PORTFOLIO_TEXT_MAX_LENGTH = 1024
 
 
-class Position(CanonicalModel):
+class _PositionFields(CanonicalModel):
     position_id: PositionId
 
     exchange: str = Field(min_length=1, max_length=64)
@@ -71,6 +71,38 @@ class Position(CanonicalModel):
         if self.rebates_received.amount < Decimal("0"):
             msg = "rebates_received amount must be nonnegative"
             raise ValueError(msg)
+        return self
+
+
+class Position(_PositionFields):
+    pass
+
+
+class PositionV2(_PositionFields):
+    """Position with authoritative remaining carrying cost for durable accounting."""
+
+    carrying_cost: Money
+
+    @model_validator(mode="after")
+    def validate_carrying_cost(self) -> Self:
+        currency = self.carrying_cost.currency
+        if any(
+            amount.currency != currency
+            for amount in (
+                self.realized_pnl,
+                self.unrealized_pnl,
+                self.fees_paid,
+                self.rebates_received,
+            )
+        ):
+            raise ValueError("position carrying cost must use the position currency")
+        if self.carrying_cost.amount < Decimal("0"):
+            raise ValueError("position carrying cost must be nonnegative")
+        if self.quantity == Decimal("0"):
+            if self.carrying_cost.amount != Decimal("0") or self.average_entry_price is not None:
+                raise ValueError("flat position must have zero carrying cost and no average price")
+        elif self.average_entry_price is None:
+            raise ValueError("open position requires an average price")
         return self
 
 

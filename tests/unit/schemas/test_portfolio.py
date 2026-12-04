@@ -13,6 +13,7 @@ from pmrp.schemas.portfolio import (
     PortfolioSnapshot,
     Position,
     PositionLot,
+    PositionV2,
     ReconciliationMismatch,
     ReconciliationResult,
     ReconciliationStatus,
@@ -49,6 +50,49 @@ def _position_payload(**overrides: object) -> dict[str, object]:
     }
     payload.update(overrides)
     return payload
+
+
+def test_position_v2_registers_carrying_cost_without_changing_v1() -> None:
+    assert get_schema_model("position", 1) is Position
+    assert get_schema_model("position", 2) is PositionV2
+    legacy = Position.model_validate(_position_payload())
+    current = PositionV2.model_validate(_position_payload(carrying_cost=_money("5.04")))
+
+    assert "carrying_cost" not in json.loads(canonical_json(legacy))
+    assert json.loads(canonical_json(current))["carrying_cost"] == _money("5.04")
+    assert PositionV2.model_validate_json(canonical_json(current)) == current
+    with pytest.raises(ValidationError):
+        PositionV2.model_validate(_position_payload())
+    with pytest.raises(ValidationError, match="Position"):
+        PortfolioSnapshot.model_validate(_portfolio_snapshot_payload(positions=(current,)))
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"carrying_cost": _money("-0.01")}, "nonnegative"),
+        ({"carrying_cost": _money("5.04", "EUR")}, "position currency"),
+        ({"quantity": "0", "carrying_cost": _money("5.04")}, "flat position"),
+        ({"quantity": "0", "carrying_cost": _money("0")}, "flat position"),
+        ({"average_entry_price": None}, "open position requires"),
+    ],
+)
+def test_position_v2_rejects_invalid_basis(overrides: dict[str, object], message: str) -> None:
+    payload = _position_payload(carrying_cost=_money("5.04"))
+    payload.update(overrides)
+    with pytest.raises(ValidationError, match=message):
+        PositionV2.model_validate(payload)
+
+
+def test_position_v2_accepts_flat_and_short_positions() -> None:
+    flat = PositionV2.model_validate(
+        _position_payload(quantity="0", average_entry_price=None, carrying_cost=_money("0"))
+    )
+    short = PositionV2.model_validate(
+        _position_payload(quantity="-12", carrying_cost=_money("5.04"))
+    )
+    assert flat.carrying_cost.amount == Decimal("0")
+    assert short.carrying_cost.amount == Decimal("5.04")
 
 
 def _position_lot_payload(**overrides: object) -> dict[str, object]:

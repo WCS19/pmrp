@@ -2375,6 +2375,10 @@ Define rounding policies per exchange.
 
 Store original exchange precision and canonical precision.
 
+Portfolio-derived carrying-cost allocations follow
+[ADR-0005](adr/0005-portfolio-cost-basis-precision.md). Persist the remaining
+basis independently of the rounded average entry price.
+
 ## 38.4 Reconciliation
 
 Reconciliation compares local state against:
