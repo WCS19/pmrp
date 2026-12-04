@@ -21,6 +21,8 @@ from pmrp.schemas.identifiers import AccountId, EventId, FillId
 from pmrp.schemas.numeric import Money
 from pmrp.schemas.orders import Fill
 from pmrp.schemas.portfolio import (
+    Position,
+    PositionV2,
     ReconciliationMismatch,
     ReconciliationResult,
     ReconciliationStatus,
@@ -31,12 +33,18 @@ from pmrp.storage import (
     create_session_factory,
     database_config_from_environment,
 )
-from pmrp.storage.errors import DuplicateRecordError, InvariantViolationError, StorageError
+from pmrp.storage.errors import (
+    ConcurrencyConflictError,
+    DuplicateRecordError,
+    InvariantViolationError,
+    StorageError,
+)
 from pmrp.storage.models import FillRow
 from pmrp.storage.repositories import (
     FillIdRepository,
     FillRecord,
     FillRepository,
+    PositionRepository,
     ReconciliationResultRepository,
 )
 
@@ -4155,6 +4163,21 @@ async def _assert_position_carrying_cost_migration() -> None:
                 {"position_id": existing},
             )
             assert updated.scalar_one() == Decimal("2.10")
+        async with create_session_factory(engine)() as session:
+            repository = PositionRepository(session)
+            position = await repository.get(existing)
+            assert isinstance(position, PositionV2)
+            assert position.carrying_cost.amount == Decimal("2.10")
+            position_fields = position.model_dump(exclude={"carrying_cost"})
+            position_fields["aggregate_version"] = position.aggregate_version + 1
+            legacy = Position.model_validate(position_fields)
+            with pytest.raises(ConcurrencyConflictError):
+                await repository.save(legacy, expected_version=position.aggregate_version)
+            updated_position = PositionV2.model_validate(
+                {**position_fields, "carrying_cost": position.carrying_cost}
+            )
+            await repository.save(updated_position, expected_version=position.aggregate_version)
+            assert await repository.get(existing) == updated_position
     finally:
         await engine.dispose()
 
