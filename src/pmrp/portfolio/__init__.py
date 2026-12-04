@@ -48,10 +48,12 @@ from pmrp.portfolio.pnl import (
     derive_journal_pnl_attribution_id,
 )
 from pmrp.portfolio.positions import (
+    LEDGER_WEIGHTED_AVERAGE_COST_METHOD,
     UNREALIZED_PNL_POLICY,
     WEIGHTED_AVERAGE_COST_METHOD,
     PositionProjectionResult,
     apply_fill_to_position,
+    apply_fill_to_position_v2,
     derive_position_id,
 )
 from pmrp.portfolio.projections import (
@@ -121,6 +123,7 @@ __all__ = [
     "FEE_REFERENCE_TYPE",
     "FILL_REFERENCE_TYPE",
     "JOURNAL_PNL_ATTRIBUTION_VERSION",
+    "LEDGER_WEIGHTED_AVERAGE_COST_METHOD",
     "REBATE_REFERENCE_TYPE",
     "RECONCILIATION_SEVERITY_MISMATCH",
     "RECONCILIATION_SEVERITY_UNKNOWN",
@@ -159,6 +162,7 @@ __all__ = [
     "apply_fee_once",
     "apply_fill_once",
     "apply_fill_to_position",
+    "apply_fill_to_position_v2",
     "apply_fills_once",
     "apply_journal_to_cash_balance",
     "apply_journal_to_cash_balance_once",
