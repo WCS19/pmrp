@@ -163,7 +163,7 @@ async def test_portfolio_unit_of_work_conforms_to_event_workflow_protocol() -> N
         assert isinstance(unit_of_work, PortfolioEventUnitOfWork)
 
 
-@pytest.mark.parametrize("fail_on_flush", [None, 1, 2, 3])
+@pytest.mark.parametrize("fail_on_flush", [None, 1, 2, 3, 4])
 async def test_reconciliation_workflow_persists_result_and_event_atomically(
     fail_on_flush: int | None,
 ) -> None:
@@ -216,7 +216,7 @@ async def test_reconciliation_workflow_persists_result_and_event_atomically(
         assert run.reason == "scheduled check"
         assert event_id.event_id == canonical.event_id == outbox.event_id == event.envelope.event_id
         assert canonical.payload == outbox.payload
-        assert session.flushed == 3
+        assert session.flushed == 4
         assert session.committed == 1
         assert session.rolled_back == 0
     else:

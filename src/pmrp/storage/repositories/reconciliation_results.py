@@ -48,14 +48,17 @@ class ReconciliationResultRepository:
         )
         try:
             self._session.add(run_row)
+            # The mismatch foreign key is immediate, and the ORM mappings have no relationship.
+            await self._session.flush()
             for mismatch_row in mismatch_rows:
                 self._session.add(mismatch_row)
-            await self._session.flush()
+            if mismatch_rows:
+                await self._session.flush()
         except SQLAlchemyError as exc:
             raise classify_storage_error(exc) from exc
 
     async def get(self, reconciliation_id: str) -> ReconciliationResult | None:
-        """Return one reconciliation result by durable reconciliation ID."""
+        """Return one result with mismatches ordered by severity and ID."""
 
         reconciliation_id = _validate_text(
             reconciliation_id,
