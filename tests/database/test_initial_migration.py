@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from alembic import command
@@ -56,10 +57,12 @@ from pmrp.storage.errors import (
 )
 from pmrp.storage.models import FillRow
 from pmrp.storage.repositories import (
+    CanonicalEventContract,
     FillIdRepository,
     FillRecord,
     FillRepository,
     JournalEntryRepository,
+    OutboxMessageRepository,
     PositionRepository,
     ReconciliationResultRepository,
 )
@@ -4275,6 +4278,16 @@ async def _assert_atomic_fill_accounting_workflow() -> None:
     second = _repository_fill("atomic_second").model_copy(
         update={"contract_id": ContractId("ctr_atomic_second")}
     )
+    initial_cash = Decimal("10000000000000000000.000000000000000001")
+    outbox_failure = EventId("evt_atomic_outbox_failure")
+    append_outbox = OutboxMessageRepository.add_events
+
+    async def append_then_fail(
+        repository: OutboxMessageRepository, events: Iterable[CanonicalEventContract]
+    ) -> None:
+        await append_outbox(repository, events)
+        raise RuntimeError("outbox write failed")
+
     try:
         async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit_of_work:
             await unit_of_work.cash_balances.add(
@@ -4283,9 +4296,9 @@ async def _assert_atomic_fill_accounting_workflow() -> None:
                     exchange=fill.exchange,
                     account_id=fill.account_id,
                     currency="USD",
-                    available=Decimal(100),
+                    available=initial_cash,
                     reserved=Decimal(0),
-                    total=Decimal(100),
+                    total=initial_cash,
                     captured_at=fill.exchange_occurred_at - timedelta(seconds=1),
                 )
             )
@@ -4299,6 +4312,11 @@ async def _assert_atomic_fill_accounting_workflow() -> None:
 
         with pytest.raises(DuplicateRecordError):
             await workflow.apply(second, currency="USD", source_event_id=source)
+        with (
+            patch.object(OutboxMessageRepository, "add_events", append_then_fail),
+            pytest.raises(RuntimeError, match="outbox write failed"),
+        ):
+            await workflow.apply(second, currency="USD", source_event_id=outbox_failure)
         async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit_of_work:
             assert (
                 await unit_of_work.fills.get_by_exchange_key(
@@ -4325,7 +4343,7 @@ async def _assert_atomic_fill_accounting_workflow() -> None:
             assert position.aggregate_version == 1
             cash = await unit_of_work.cash_balances.get_record("cash_atomic_fill")
             assert cash is not None
-            assert cash.balance.total == Decimal("99.09")
+            assert cash.balance.total == Decimal("9999999999999999999.090000000000000001")
             assert cash.aggregate_version == 1
 
         async with engine.connect() as connection:
@@ -4345,6 +4363,18 @@ async def _assert_atomic_fill_accounting_workflow() -> None:
                 ("portfolio.position_changed", 2, True),
             ]
             assert emitted[0][2] == emitted[1][2]
+            rolled_back = (
+                await connection.execute(
+                    text(
+                        "SELECT (SELECT count(*) FROM pmrp_event.canonical_events "
+                        "WHERE causation_id = :source), "
+                        "(SELECT count(*) FROM pmrp_event.outbox_messages "
+                        "WHERE payload->'envelope'->>'causation_id' = :source)"
+                    ),
+                    {"source": str(outbox_failure)},
+                )
+            ).one()
+            assert tuple(rolled_back) == (0, 0)
         assert (
             await workflow.apply(
                 second, currency="USD", source_event_id=EventId("evt_atomic_fill_second")
