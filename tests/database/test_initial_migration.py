@@ -34,6 +34,7 @@ from pmrp.storage.errors import DuplicateRecordError, InvariantViolationError, S
 from pmrp.storage.models import FillRow
 from pmrp.storage.repositories import (
     FillIdRepository,
+    FillRecord,
     FillRepository,
     ReconciliationResultRepository,
 )
@@ -3731,10 +3732,16 @@ async def _assert_fill_repository_appends_once() -> None:
     )
     fill = _repository_fill("append")
     event_id = EventId("evt_fill_repository")
+    key = {
+        "exchange": fill.exchange,
+        "account_id": fill.account_id,
+        "exchange_fill_id": fill.exchange_fill_id,
+    }
     session_factory = create_session_factory(engine)
     try:
         async with session_factory() as session:
             repository = FillRepository(session)
+            assert await repository.get_by_exchange_key(**key) is None
             too_precise = fill.model_copy(update={"price": Decimal("0.4500000000000000001")})
             with pytest.raises(InvariantViolationError, match="exceeds database scale"):
                 await repository.add_once(too_precise, source_event_id=event_id)
@@ -3757,6 +3764,13 @@ async def _assert_fill_repository_appends_once() -> None:
             assert not await repository.add_once(
                 fill, source_event_id=EventId("evt_fill_duplicate")
             )
+            assert await repository.get_by_exchange_key(**key) == FillRecord(fill, event_id)
+            with pytest.raises(InvariantViolationError, match="no matching canonical fill"):
+                await repository.get_by_exchange_key(
+                    exchange=fill.exchange,
+                    account_id=fill.account_id,
+                    exchange_fill_id=_repository_fill("claim").exchange_fill_id,
+                )
             row = (
                 await session.scalars(select(FillRow).where(FillRow.fill_id == str(fill.fill_id)))
             ).one()
