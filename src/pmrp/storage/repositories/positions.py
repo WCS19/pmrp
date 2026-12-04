@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from decimal import Context, Decimal, InvalidOperation
+
 from sqlalchemy import Select, Update, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pmrp.schemas.identifiers import AccountId, ContractId, MarketId, OutcomeId, PositionId
 from pmrp.schemas.numeric import Money
-from pmrp.schemas.portfolio import Position
+from pmrp.schemas.portfolio import Position, PositionV2
 from pmrp.storage.errors import (
     ConcurrencyConflictError,
     InvariantViolationError,
@@ -20,6 +22,9 @@ _TEXT_FILTER_MAX_LENGTH = 128
 _EXCHANGE_MAX_LENGTH = 64
 _DEFAULT_LIST_LIMIT = 500
 _MAX_LIST_LIMIT = 5_000
+_DATABASE_QUANTUM = Decimal("0.000000000000000001")
+
+type StoredPosition = Position | PositionV2
 
 
 class PositionRepository:
@@ -28,7 +33,7 @@ class PositionRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def add(self, position: Position) -> None:
+    async def add(self, position: StoredPosition) -> None:
         """Insert a position projection and flush without committing."""
 
         row = position_to_row(position)
@@ -38,7 +43,7 @@ class PositionRepository:
         except SQLAlchemyError as exc:
             raise classify_storage_error(exc) from exc
 
-    async def get(self, position_id: PositionId | str) -> Position | None:
+    async def get(self, position_id: PositionId | str) -> StoredPosition | None:
         """Return a position by durable position ID."""
 
         position_id = _validate_identifier(position_id, PositionId)
@@ -51,7 +56,7 @@ class PositionRepository:
         exchange: str,
         account_id: AccountId | str,
         contract_id: ContractId | str,
-    ) -> Position | None:
+    ) -> StoredPosition | None:
         """Return the unique position for an exchange account and contract."""
 
         exchange = _validate_text(exchange, field_name="exchange", max_length=_EXCHANGE_MAX_LENGTH)
@@ -71,7 +76,7 @@ class PositionRepository:
         account_id: AccountId | str,
         market_id: MarketId | str | None = None,
         limit: int = _DEFAULT_LIST_LIMIT,
-    ) -> tuple[Position, ...]:
+    ) -> tuple[StoredPosition, ...]:
         """Return account positions, optionally scoped to one market."""
 
         exchange = _validate_text(exchange, field_name="exchange", max_length=_EXCHANGE_MAX_LENGTH)
@@ -91,8 +96,8 @@ class PositionRepository:
             statement = statement.where(PositionRow.market_id == str(market_id))
         return await self._many(statement)
 
-    async def save(self, position: Position, *, expected_version: int) -> None:
-        """Save a position only when the durable version matches."""
+    async def save(self, position: StoredPosition, *, expected_version: int) -> None:
+        """Save only when the aggregate version and accounting version match."""
 
         _validate_expected_version(expected_version)
         if position.aggregate_version != expected_version + 1:
@@ -106,6 +111,9 @@ class PositionRepository:
             .where(
                 PositionRow.position_id == str(position.position_id),
                 PositionRow.aggregate_version == expected_version,
+                PositionRow.carrying_cost_amount.is_not(None)
+                if isinstance(position, PositionV2)
+                else PositionRow.carrying_cost_amount.is_(None),
             )
             .values(**_position_row_values(position))
         )
@@ -117,7 +125,7 @@ class PositionRepository:
                 context={"position_id": str(position.position_id)},
             )
 
-    async def _one_or_none(self, statement: Select[tuple[PositionRow]]) -> Position | None:
+    async def _one_or_none(self, statement: Select[tuple[PositionRow]]) -> StoredPosition | None:
         try:
             result = await self._session.execute(statement)
         except SQLAlchemyError as exc:
@@ -128,7 +136,7 @@ class PositionRepository:
             return None
         return position_from_row(row)
 
-    async def _many(self, statement: Select[tuple[PositionRow]]) -> tuple[Position, ...]:
+    async def _many(self, statement: Select[tuple[PositionRow]]) -> tuple[StoredPosition, ...]:
         try:
             result = await self._session.execute(statement)
         except SQLAlchemyError as exc:
@@ -146,38 +154,43 @@ class PositionRepository:
         return int(getattr(result, "rowcount", 0) or 0)
 
 
-def position_to_row(position: Position) -> PositionRow:
+def position_to_row(position: StoredPosition) -> PositionRow:
     """Map a canonical position into its storage row."""
 
     return PositionRow(**_position_row_values(position))
 
 
-def position_from_row(row: PositionRow) -> Position:
+def position_from_row(row: PositionRow) -> StoredPosition:
     """Map a storage row into a validated canonical position."""
 
     currency = row.currency
-    return Position(
-        position_id=PositionId(row.position_id),
-        exchange=row.exchange,
-        account_id=AccountId(row.account_id),
-        market_id=MarketId(row.market_id),
-        contract_id=ContractId(row.contract_id),
-        outcome_id=OutcomeId(row.outcome_id),
-        quantity=row.quantity,
-        average_entry_price=row.average_entry_price,
-        realized_pnl=Money(amount=row.realized_pnl_amount, currency=currency),
-        unrealized_pnl=Money(amount=row.unrealized_pnl_amount, currency=currency),
-        fees_paid=Money(amount=row.fees_paid_amount, currency=currency),
-        rebates_received=Money(amount=row.rebates_received_amount, currency=currency),
-        opened_at=row.opened_at,
-        last_updated_at=row.last_updated_at,
-        aggregate_version=row.aggregate_version,
+    values = {
+        "position_id": row.position_id,
+        "exchange": row.exchange,
+        "account_id": row.account_id,
+        "market_id": row.market_id,
+        "contract_id": row.contract_id,
+        "outcome_id": row.outcome_id,
+        "quantity": row.quantity,
+        "average_entry_price": row.average_entry_price,
+        "realized_pnl": Money(amount=row.realized_pnl_amount, currency=currency),
+        "unrealized_pnl": Money(amount=row.unrealized_pnl_amount, currency=currency),
+        "fees_paid": Money(amount=row.fees_paid_amount, currency=currency),
+        "rebates_received": Money(amount=row.rebates_received_amount, currency=currency),
+        "opened_at": row.opened_at,
+        "last_updated_at": row.last_updated_at,
+        "aggregate_version": row.aggregate_version,
+    }
+    if row.carrying_cost_amount is None:
+        return Position.model_validate(values)
+    return PositionV2.model_validate(
+        {**values, "carrying_cost": Money(amount=row.carrying_cost_amount, currency=currency)}
     )
 
 
-def _position_row_values(position: Position) -> dict[str, object]:
+def _position_row_values(position: StoredPosition) -> dict[str, object]:
     currency = _position_currency(position)
-    return {
+    values: dict[str, object] = {
         "position_id": str(position.position_id),
         "exchange": position.exchange,
         "account_id": str(position.account_id),
@@ -195,9 +208,29 @@ def _position_row_values(position: Position) -> dict[str, object]:
         "last_updated_at": position.last_updated_at,
         "aggregate_version": position.aggregate_version,
     }
+    if isinstance(position, PositionV2):
+        values["carrying_cost_amount"] = position.carrying_cost.amount
+        _validate_exact_storage(values)
+    return values
 
 
-def _position_currency(position: Position) -> str:
+def _validate_exact_storage(values: dict[str, object]) -> None:
+    context = Context(prec=38, traps=[InvalidOperation])
+    for field_name, value in values.items():
+        if not isinstance(value, Decimal):
+            continue
+        try:
+            representable = value == value.quantize(_DATABASE_QUANTUM, context=context)
+        except InvalidOperation:
+            representable = False
+        if not representable:
+            raise InvariantViolationError(
+                "position decimal cannot be represented exactly in storage",
+                context={"field_name": field_name},
+            )
+
+
+def _position_currency(position: StoredPosition) -> str:
     currencies = {
         position.realized_pnl.currency,
         position.unrealized_pnl.currency,

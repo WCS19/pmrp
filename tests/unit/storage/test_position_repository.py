@@ -12,7 +12,7 @@ from sqlalchemy.sql import ClauseElement
 
 from pmrp.schemas.identifiers import AccountId, ContractId, MarketId, PositionId
 from pmrp.schemas.numeric import Money
-from pmrp.schemas.portfolio import Position
+from pmrp.schemas.portfolio import Position, PositionV2
 from pmrp.storage import ConcurrencyConflictError, InvariantViolationError, PersistenceTimeoutError
 from pmrp.storage.models import PositionRow
 from pmrp.storage.repositories import (
@@ -54,6 +54,28 @@ def test_position_from_row_round_trips_position() -> None:
     row = position_to_row(position)
 
     assert position_from_row(row) == position
+
+
+def test_position_v2_round_trips_carrying_cost() -> None:
+    original = _position()
+    position = PositionV2.model_validate(
+        {**original.model_dump(), "carrying_cost": Money(amount="5.25", currency="USD")}
+    )
+    row = position_to_row(position)
+
+    assert row.carrying_cost_amount == Decimal("5.25")
+    assert position_from_row(row) == position
+
+
+@pytest.mark.parametrize("amount", ["0.0000000000000000001", "1e20"])
+def test_position_v2_rejects_unrepresentable_carrying_cost(amount: str) -> None:
+    position = PositionV2.model_validate(
+        {**_position().model_dump(), "carrying_cost": Money(amount=amount, currency="USD")}
+    )
+
+    with pytest.raises(InvariantViolationError, match="represented exactly") as error:
+        position_to_row(position)
+    assert error.value.context == {"field_name": "carrying_cost_amount"}
 
 
 def test_position_to_row_rejects_mixed_money_currencies() -> None:
@@ -180,6 +202,25 @@ async def test_repository_save_updates_expected_version_and_flushes_without_comm
     assert "aggregate_version=4" in sql
     assert "positions.position_id = 'pos_01k00000000000000000000000'" in sql
     assert "positions.aggregate_version = 3" in sql
+    assert "positions.carrying_cost_amount IS NULL" in sql
+
+
+@pytest.mark.asyncio
+async def test_repository_save_v2_matches_only_rows_with_verified_basis() -> None:
+    session = _FakeSession(results=(_FakeUpdateResult(rowcount=1),))
+    repository = PositionRepository(session)  # type: ignore[arg-type]
+    position = PositionV2.model_validate(
+        {
+            **_position(aggregate_version=4).model_dump(),
+            "carrying_cost": Money(amount="5.25", currency="USD"),
+        }
+    )
+
+    await repository.save(position, expected_version=3)
+
+    sql = _compile(session.statements[0])
+    assert "carrying_cost_amount=5.25" in sql
+    assert "positions.carrying_cost_amount IS NOT NULL" in sql
 
 
 @pytest.mark.asyncio
