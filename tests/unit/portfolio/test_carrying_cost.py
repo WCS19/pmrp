@@ -1,6 +1,6 @@
 """Regression tests for exact portfolio cost allocation."""
 
-from decimal import Decimal, Inexact, Rounded, localcontext
+from decimal import Decimal, DefaultContext, Inexact, Rounded, localcontext
 
 import pytest
 
@@ -31,6 +31,23 @@ def test_partial_close_rounds_half_even_once(basis: str, allocated: str) -> None
     )
     assert actual == Decimal(allocated)
     assert actual + remaining == Decimal(basis)
+
+
+def test_partial_close_rounds_above_half_up() -> None:
+    actual, remaining = split_carrying_cost(
+        Decimal("2e-18"), open_quantity=Decimal(3), closed_quantity=Decimal(1)
+    )
+    assert actual == remaining == Decimal("1e-18")
+
+
+def test_max_width_basis_ignores_mutable_default_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(DefaultContext, "Emax", 0)
+    basis = Decimal("99999999999999999999.999999999999999999")
+    assert reporting_average(basis, open_quantity=Decimal(1)) == basis
+    assert split_carrying_cost(basis, open_quantity=Decimal(1), closed_quantity=Decimal(1)) == (
+        basis,
+        Decimal(0),
+    )
 
 
 @pytest.mark.parametrize("closed", ["0", "4"])

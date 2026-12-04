@@ -1,6 +1,6 @@
 """Exact allocation of ledger-scale carrying cost under ADR-0005."""
 
-from decimal import Context, Decimal, InvalidOperation
+from decimal import ROUND_HALF_EVEN, Context, Decimal, InvalidOperation
 
 from pmrp.portfolio.errors import PortfolioProjectionError
 
@@ -44,8 +44,18 @@ def reporting_average(carrying_cost: Decimal, *, open_quantity: Decimal) -> Deci
 def _ledger_units(value: Decimal, field_name: str) -> int:
     if not isinstance(value, Decimal) or not value.is_finite() or value < 0:
         raise PortfolioProjectionError(f"{field_name} must be a finite nonnegative Decimal")
+    context = Context(
+        prec=38,
+        rounding=ROUND_HALF_EVEN,
+        Emin=-_SCALE,
+        Emax=19,
+        capitals=1,
+        clamp=0,
+        flags=[],
+        traps=[InvalidOperation],
+    )
     try:
-        quantized = value.quantize(_QUANTUM, context=Context(prec=38, traps=[InvalidOperation]))
+        quantized = value.quantize(_QUANTUM, context=context)
     except InvalidOperation as exc:
         raise PortfolioProjectionError(f"{field_name} exceeds ledger precision") from exc
     if quantized != value:
