@@ -16,17 +16,26 @@ from sqlalchemy import bindparam, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from pmrp.clock import FrozenClock
+from pmrp.events import (
+    DeterministicEventIdentifierGenerator,
+    EventFactory,
+    default_event_type_registry,
+)
 from pmrp.portfolio import (
     ACCOUNT_POSITION_COST,
     ACCOUNT_REALIZED_TRADING_PNL,
+    FillAccountingWorkflow,
+    PortfolioEventFactory,
     apply_fill_to_position_v2,
     build_fill_journal_entry,
 )
 from pmrp.schemas.enums import LiquidityRole, Side
-from pmrp.schemas.identifiers import AccountId, EventId, FillId
+from pmrp.schemas.identifiers import AccountId, ContractId, EventId, FillId
 from pmrp.schemas.numeric import Money
 from pmrp.schemas.orders import Fill
 from pmrp.schemas.portfolio import (
+    CashBalance,
     Position,
     PositionV2,
     ReconciliationMismatch,
@@ -372,6 +381,7 @@ def test_migrations_upgrade_downgrade_and_reupgrade_empty_database() -> None:
     asyncio.run(_assert_portfolio_storage_constraints())
     asyncio.run(_assert_v2_fill_journal_clears_cost())
     asyncio.run(_assert_v2_wide_fill_journal_round_trips())
+    asyncio.run(_assert_atomic_fill_accounting_workflow())
     assert asyncio.run(_pnl_settlements_state()) == (
         True,
         ("attribution_id",),
@@ -4239,6 +4249,121 @@ async def _assert_v2_wide_fill_journal_round_trips() -> None:
             await session.commit()
         async with session_factory() as session:
             assert await JournalEntryRepository(session).get(entry.journal_entry_id) == entry
+    finally:
+        await engine.dispose()
+
+
+async def _assert_atomic_fill_accounting_workflow() -> None:
+    engine = create_database_engine(
+        database_config_from_environment(os.environ, fallback_url=None),
+    )
+    session_factory = create_session_factory(engine)
+    fill = _repository_fill("atomic")
+    source = EventId("evt_atomic_fill")
+    clock = FrozenClock(fill.received_at)
+    workflow = FillAccountingWorkflow(
+        unit_of_work_factory=lambda: SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory),
+        event_factory=PortfolioEventFactory(
+            EventFactory(
+                clock=clock,
+                registry=default_event_type_registry(),
+                identifier_generator=DeterministicEventIdentifierGenerator(),
+            )
+        ),
+        clock=clock,
+    )
+    second = _repository_fill("atomic_second").model_copy(
+        update={"contract_id": ContractId("ctr_atomic_second")}
+    )
+    try:
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit_of_work:
+            await unit_of_work.cash_balances.add(
+                CashBalance(
+                    balance_id="cash_atomic_fill",
+                    exchange=fill.exchange,
+                    account_id=fill.account_id,
+                    currency="USD",
+                    available=Decimal(100),
+                    reserved=Decimal(0),
+                    total=Decimal(100),
+                    captured_at=fill.exchange_occurred_at - timedelta(seconds=1),
+                )
+            )
+            await unit_of_work.commit()
+
+        applied = await workflow.apply(fill, currency="USD", source_event_id=source)
+        duplicate = await workflow.apply(fill, currency="USD", source_event_id=EventId("evt_retry"))
+        assert applied.applied
+        assert not duplicate.applied
+        assert applied.journal_entry == duplicate.journal_entry
+
+        with pytest.raises(DuplicateRecordError):
+            await workflow.apply(second, currency="USD", source_event_id=source)
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit_of_work:
+            assert (
+                await unit_of_work.fills.get_by_exchange_key(
+                    exchange=second.exchange,
+                    account_id=second.account_id,
+                    exchange_fill_id=second.exchange_fill_id,
+                )
+                is None
+            )
+            assert (
+                await unit_of_work.positions.get_by_contract(
+                    exchange=second.exchange,
+                    account_id=second.account_id,
+                    contract_id=second.contract_id,
+                )
+                is None
+            )
+            position = await unit_of_work.positions.get_by_contract(
+                exchange=fill.exchange, account_id=fill.account_id, contract_id=fill.contract_id
+            )
+            assert isinstance(position, PositionV2)
+            assert position.carrying_cost.amount == Decimal("0.90")
+            assert position.quantity == 2
+            assert position.aggregate_version == 1
+            cash = await unit_of_work.cash_balances.get_record("cash_atomic_fill")
+            assert cash is not None
+            assert cash.balance.total == Decimal("99.09")
+            assert cash.aggregate_version == 1
+
+        async with engine.connect() as connection:
+            emitted = (
+                await connection.execute(
+                    text(
+                        "SELECT e.event_type, e.schema_version, e.correlation_id, "
+                        "e.payload = o.payload FROM pmrp_event.canonical_events e "
+                        "JOIN pmrp_event.outbox_messages o ON e.event_id = o.event_id "
+                        "WHERE e.causation_id = :source ORDER BY e.event_type"
+                    ),
+                    {"source": str(source)},
+                )
+            ).all()
+            assert [(row[0], row[1], row[3]) for row in emitted] == [
+                ("portfolio.cash_balance_changed", 1, True),
+                ("portfolio.position_changed", 2, True),
+            ]
+            assert emitted[0][2] == emitted[1][2]
+        assert (
+            await workflow.apply(
+                second, currency="USD", source_event_id=EventId("evt_atomic_fill_second")
+            )
+        ).applied
+        increase = _repository_fill("atomic_increase")
+        assert (
+            await workflow.apply(
+                increase, currency="USD", source_event_id=EventId("evt_atomic_fill_increase")
+            )
+        ).applied
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit_of_work:
+            updated = await unit_of_work.positions.get_by_contract(
+                exchange=fill.exchange, account_id=fill.account_id, contract_id=fill.contract_id
+            )
+            assert isinstance(updated, PositionV2)
+            assert updated.quantity == 4
+            assert updated.carrying_cost.amount == Decimal("1.80")
+            assert updated.aggregate_version == 2
     finally:
         await engine.dispose()
 
