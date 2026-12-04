@@ -254,11 +254,9 @@ def apply_settlement_to_position_v2(
             position=position, settlement=settlement, currency=currency
         )
         assert settlement.settled_at is not None
-        if settlement.settled_at < position.last_updated_at:
-            raise PortfolioProjectionError(
-                "settlement settled_at is older than the position update horizon"
-            )
         require_ledger_amount(position.realized_pnl.amount, "position realized PnL")
+        require_ledger_amount(position.fees_paid.amount, "fees paid")
+        require_ledger_amount(position.rebates_received.amount, "rebates received")
         realized_total = position.realized_pnl.amount + accounting.settlement_pnl.amount
         require_ledger_amount(realized_total, "cumulative realized PnL")
     zero = Money(amount=_ZERO, currency=currency)
@@ -299,6 +297,11 @@ def _build_verified_settlement_accounting(
         currency=currency,
         allowed_statuses=frozenset({SettlementStatus.SETTLED}),
     )
+    assert settlement.settled_at is not None
+    if settlement.settled_at < position.last_updated_at:
+        raise PortfolioProjectionError(
+            "settlement settled_at is older than the position update horizon"
+        )
     assert settlement.payout_per_unit is not None
     require_ledger_amount(position.quantity, "position quantity")
     require_ledger_amount(position.carrying_cost.amount, "carrying cost")

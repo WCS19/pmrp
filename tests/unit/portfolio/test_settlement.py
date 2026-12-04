@@ -153,6 +153,25 @@ def test_verified_settlement_rejects_stale_settlement() -> None:
     settlement = _settlement(winning_outcome_ids=("out_yes",), payout_per_unit="1")
     with pytest.raises(PortfolioProjectionError, match="older than the position update horizon"):
         apply_settlement_to_position_v2(position=position, settlement=settlement, currency="USD")
+    with pytest.raises(PortfolioProjectionError, match="older than the position update horizon"):
+        build_settlement_journal_entry_v2(
+            position=position,
+            settlement=settlement,
+            currency="USD",
+            source_event_id=SOURCE_EVENT_ID,
+            created_at=CREATED_AT,
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "label"), [("fees_paid", "fees paid"), ("rebates_received", "rebates received")]
+)
+def test_verified_settlement_rejects_unpostable_carried_amount(field: str, label: str) -> None:
+    position = _verified_position(quantity="3", average_entry_price="0.33", carrying_cost="1")
+    position = PositionV2.model_validate({**position.model_dump(), field: _money("1e-19")})
+    settlement = _settlement(winning_outcome_ids=("out_yes",), payout_per_unit="1")
+    with pytest.raises(PortfolioProjectionError, match=f"{label} exceeds ledger scale"):
+        apply_settlement_to_position_v2(position=position, settlement=settlement, currency="USD")
 
 
 def test_build_settlement_journal_entry_balances_long_win() -> None:
