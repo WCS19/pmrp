@@ -68,29 +68,37 @@ class EventTypeRegistration:
 
 
 class EventTypeRegistry:
-    """Runtime registry mapping event types to canonical schema versions."""
+    """Map event types and versions, defaulting to the first registered version."""
 
     def __init__(self, registrations: tuple[EventTypeRegistration, ...] = ()) -> None:
-        self._registrations: dict[str, EventTypeRegistration] = {}
+        self._registrations: dict[tuple[str, int], EventTypeRegistration] = {}
+        self._default_versions: dict[str, int] = {}
         for registration in registrations:
             self.register(registration)
 
     def register(self, registration: EventTypeRegistration) -> None:
-        if registration.event_type in self._registrations:
+        key = (registration.event_type, registration.schema_version)
+        if key in self._registrations:
             msg = f"event type is already registered: {registration.event_type}"
             raise ValueError(msg)
-        self._registrations[registration.event_type] = registration
+        self._registrations[key] = registration
+        self._default_versions.setdefault(registration.event_type, registration.schema_version)
 
-    def get(self, event_type: str) -> EventTypeRegistration:
+    def get(self, event_type: str, *, schema_version: int | None = None) -> EventTypeRegistration:
         _validate_event_type(event_type)
         try:
-            return self._registrations[event_type]
+            version = (
+                self._default_versions[event_type]
+                if schema_version is None
+                else parse_schema_version(schema_version)
+            )
+            return self._registrations[event_type, version]
         except KeyError as exc:
             msg = f"event type is not registered: {event_type}"
             raise UnknownEventTypeError(msg) from exc
 
-    def schema_version_for(self, event_type: str) -> int:
-        return self.get(event_type).schema_version
+    def schema_version_for(self, event_type: str, *, schema_version: int | None = None) -> int:
+        return self.get(event_type, schema_version=schema_version).schema_version
 
     def registrations(self) -> tuple[EventTypeRegistration, ...]:
         return tuple(self._registrations.values())
@@ -98,13 +106,17 @@ class EventTypeRegistry:
 
 def default_event_type_registrations() -> tuple[EventTypeRegistration, ...]:
     """Return canonical event-type registrations for implemented event schemas."""
-    return tuple(
+    registrations = tuple(
         EventTypeRegistration(
             event_type=event_type,
             schema_name=schema_name,
             schema_version=_CANONICAL_EVENT_SCHEMA_VERSION,
         )
         for event_type, schema_name in _CANONICAL_EVENT_TYPE_SCHEMAS
+    )
+    return (
+        *registrations,
+        EventTypeRegistration(PORTFOLIO_POSITION_CHANGED_EVENT_TYPE, "position_changed_event", 2),
     )
 
 

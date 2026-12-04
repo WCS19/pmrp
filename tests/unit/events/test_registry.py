@@ -87,7 +87,19 @@ def test_default_event_type_registrations_cover_implemented_canonical_events() -
     assert by_event_type[PORTFOLIO_MISMATCH_DETECTED_EVENT_TYPE].schema_name == (
         "portfolio_mismatch_detected_event"
     )
-    assert all(registration.schema_version == 1 for registration in registrations)
+    assert {
+        (registration.event_type, registration.schema_version) for registration in registrations
+    } == {(event_type, 1) for event_type in by_event_type} | {
+        (PORTFOLIO_POSITION_CHANGED_EVENT_TYPE, 2)
+    }
+
+
+def test_position_event_v2_requires_explicit_version_selection() -> None:
+    registry = default_event_type_registry()
+    assert registry.schema_version_for(PORTFOLIO_POSITION_CHANGED_EVENT_TYPE) == 1
+    assert registry.schema_version_for(PORTFOLIO_POSITION_CHANGED_EVENT_TYPE, schema_version=2) == 2
+    with pytest.raises(UnknownEventTypeError, match="not registered"):
+        registry.get(PORTFOLIO_POSITION_CHANGED_EVENT_TYPE, schema_version=3)
 
 
 def test_default_event_type_registry_returns_fresh_mutable_registry() -> None:

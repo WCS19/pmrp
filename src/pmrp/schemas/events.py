@@ -28,6 +28,7 @@ from pmrp.schemas.portfolio import (
     CashBalance,
     PnlAttribution,
     Position,
+    PositionV2,
     ReconciliationResult,
     ReconciliationStatus,
 )
@@ -378,6 +379,25 @@ class PositionChangedEvent(CanonicalModel):
     @model_validator(mode="after")
     def validate_envelope(self) -> Self:
         _validate_event_type(self.envelope, PORTFOLIO_POSITION_CHANGED_EVENT_TYPE)
+        if self.envelope.schema_version != 1:
+            raise ValueError("v1 position event requires schema version 1")
+        _validate_position_lineage(self.envelope, self.current_position)
+        if self.previous_position is not None:
+            _validate_position_identity(self.previous_position, self.current_position)
+        return self
+
+
+class PositionChangedEventV2(CanonicalModel):
+    envelope: EventEnvelope
+    previous_position: PositionV2 | None = None
+    current_position: PositionV2
+    source_fill_id: FillId | None = None
+
+    @model_validator(mode="after")
+    def validate_envelope(self) -> Self:
+        _validate_event_type(self.envelope, PORTFOLIO_POSITION_CHANGED_EVENT_TYPE)
+        if self.envelope.schema_version != 2:
+            raise ValueError("v2 position event requires schema version 2")
         _validate_position_lineage(self.envelope, self.current_position)
         if self.previous_position is not None:
             _validate_position_identity(self.previous_position, self.current_position)
@@ -565,7 +585,7 @@ def _validate_reconciliation_lineage(
 
 def _validate_position_lineage(
     envelope: EventEnvelope,
-    position: Position,
+    position: Position | PositionV2,
 ) -> None:
     _validate_exchange_lineage(
         envelope.exchange,
@@ -584,7 +604,9 @@ def _validate_position_lineage(
     )
 
 
-def _validate_position_identity(previous: Position, current: Position) -> None:
+def _validate_position_identity(
+    previous: Position | PositionV2, current: Position | PositionV2
+) -> None:
     identity_fields = (
         "position_id",
         "exchange",

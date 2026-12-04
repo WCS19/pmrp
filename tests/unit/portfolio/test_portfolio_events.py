@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
+from pydantic import ValidationError
 
 from pmrp.clock import FrozenClock
 from pmrp.events import (
@@ -25,6 +26,7 @@ from pmrp.schemas.events import (
     PortfolioMismatchDetectedEvent,
     PortfolioReconciledEvent,
     PositionChangedEvent,
+    PositionChangedEventV2,
 )
 from pmrp.schemas.identifiers import AccountId, ContractId, MarketId, OutcomeId, StrategyId
 from pmrp.schemas.numeric import Money
@@ -32,10 +34,13 @@ from pmrp.schemas.portfolio import (
     CashBalance,
     PnlAttribution,
     Position,
+    PositionV2,
     ReconciliationMismatch,
     ReconciliationResult,
     ReconciliationStatus,
 )
+from pmrp.schemas.serialization import canonical_json
+from pmrp.schemas.versions import get_schema_model
 
 pytestmark = pytest.mark.unit
 
@@ -74,6 +79,32 @@ def test_portfolio_event_factory_builds_position_changed_event_with_lineage() ->
     assert event.previous_position == previous_position
     assert event.current_position == current_position
     assert event.source_fill_id == "fill_portfolio_event"
+
+
+def test_portfolio_event_factory_preserves_position_v2_basis_and_lineage() -> None:
+    position = PositionV2.model_validate(
+        {**_position().model_dump(), "carrying_cost": Money(amount="2.10", currency="USD")}
+    )
+    event = _portfolio_event_factory().build_position_changed_event_v2(
+        current_position=position,
+        source_fill_id="fill_portfolio_event",
+        correlation_id="corr_portfolio_event",
+        causation_id="evt_portfolio_event_source",
+    )
+    assert event.envelope.schema_version == 2
+    assert event.envelope.account_id == position.account_id
+    assert event.envelope.causation_id == "evt_portfolio_event_source"
+    assert get_schema_model("position_changed_event", 2) is PositionChangedEventV2
+    assert PositionChangedEventV2.model_validate_json(canonical_json(event)) == event
+    with pytest.raises(ValidationError):
+        PositionChangedEvent.model_validate_json(canonical_json(event))
+    with pytest.raises(ValidationError, match="requires schema version 2"):
+        PositionChangedEventV2.model_validate(
+            {
+                **event.model_dump(),
+                "envelope": event.envelope.model_copy(update={"schema_version": 1}),
+            }
+        )
 
 
 def test_portfolio_event_factory_builds_cash_balance_changed_event_with_lineage() -> None:

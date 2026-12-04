@@ -3781,6 +3781,7 @@ The initial event registry should include at least:
 - order.cancelled v1
 - order.lost v1
 - portfolio.position_changed v1
+- portfolio.position_changed v2 (embeds Position v2 with verified carrying cost)
 - portfolio.cash_balance_changed v1
 - portfolio.pnl_updated v1
 - portfolio.reconciled v1
