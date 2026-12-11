@@ -28,8 +28,11 @@ from pmrp.portfolio import (
     ACCOUNT_REALIZED_TRADING_PNL,
     FillAccountingWorkflow,
     PortfolioEventFactory,
+    PortfolioProjectionError,
+    SettlementAccountingWorkflow,
     apply_fill_to_position_v2,
     build_fill_journal_entry,
+    derive_settlement_journal_entry_id,
 )
 from pmrp.schemas.enums import LiquidityRole, Side
 from pmrp.schemas.identifiers import AccountId, ContractId, EventId, FillId
@@ -42,6 +45,8 @@ from pmrp.schemas.portfolio import (
     ReconciliationMismatch,
     ReconciliationResult,
     ReconciliationStatus,
+    Settlement,
+    SettlementStatus,
 )
 from pmrp.storage import (
     SqlAlchemyPortfolioUnitOfWork,
@@ -385,6 +390,7 @@ def test_migrations_upgrade_downgrade_and_reupgrade_empty_database() -> None:
     asyncio.run(_assert_v2_fill_journal_clears_cost())
     asyncio.run(_assert_v2_wide_fill_journal_round_trips())
     asyncio.run(_assert_atomic_fill_accounting_workflow())
+    asyncio.run(_assert_atomic_settlement_accounting_workflow())
     assert asyncio.run(_pnl_settlements_state()) == (
         True,
         ("attribution_id",),
@@ -4394,6 +4400,150 @@ async def _assert_atomic_fill_accounting_workflow() -> None:
             assert updated.quantity == 4
             assert updated.carrying_cost.amount == Decimal("1.80")
             assert updated.aggregate_version == 2
+    finally:
+        await engine.dispose()
+
+
+async def _assert_atomic_settlement_accounting_workflow() -> None:
+    engine = create_database_engine(
+        database_config_from_environment(os.environ, fallback_url=None),
+    )
+    session_factory = create_session_factory(engine)
+    fill = _repository_fill("atomic_settlement").model_copy(
+        update={"account_id": AccountId("acct_atomic_settlement")}
+    )
+    position = apply_fill_to_position_v2(None, fill, currency="USD").position
+    settled_at = fill.received_at + timedelta(minutes=1)
+    settlement = Settlement(
+        settlement_id="set_atomic",
+        market_id=fill.market_id,
+        exchange=fill.exchange,
+        status=SettlementStatus.SETTLED,
+        winning_outcome_ids=(fill.outcome_id,),
+        resolved_at=settled_at,
+        finalized_at=settled_at,
+        settled_at=settled_at,
+        payout_per_unit=Decimal(1),
+        source="exchange",
+    )
+    clock = FrozenClock(settled_at)
+    workflow = SettlementAccountingWorkflow(
+        unit_of_work_factory=lambda: SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory),
+        event_factory=PortfolioEventFactory(
+            EventFactory(
+                clock=clock,
+                registry=default_event_type_registry(),
+                identifier_generator=DeterministicEventIdentifierGenerator(event_counter=100),
+            )
+        ),
+        clock=clock,
+    )
+    key = {"position_id": position.position_id, "settlement_id": settlement.settlement_id}
+    source = EventId("evt_atomic_settlement")
+    failure = EventId("evt_atomic_settlement_failure")
+    journal_id = derive_settlement_journal_entry_id(position, settlement)
+    append_outbox = OutboxMessageRepository.add_events
+
+    async def append_then_fail(
+        repository: OutboxMessageRepository, events: Iterable[CanonicalEventContract]
+    ) -> None:
+        await append_outbox(repository, events)
+        raise RuntimeError("settlement publication failed")
+
+    try:
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
+            await unit.positions.add(position)
+            with pytest.raises(InvariantViolationError, match="represented exactly"):
+                await unit.settlements.add(
+                    settlement.model_copy(update={"payout_per_unit": Decimal("5e-19")})
+                )
+            await unit.settlements.add(settlement)
+            await unit.commit()
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
+            with pytest.raises(InvariantViolationError, match="immutable"):
+                await unit.settlements.save(
+                    settlement.model_copy(update={"payout_per_unit": Decimal("0.5")})
+                )
+            assert await unit.settlements.get(settlement.settlement_id) == settlement
+        with pytest.raises(PortfolioProjectionError, match="requires an existing cash balance"):
+            await workflow.apply(**key, currency="USD", source_event_id=source)
+
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
+            assert await unit.positions.get(position.position_id) == position
+            await unit.cash_balances.add(
+                CashBalance(
+                    balance_id="cash_atomic_settlement",
+                    exchange=fill.exchange,
+                    account_id=fill.account_id,
+                    currency="USD",
+                    available=Decimal(100),
+                    reserved=Decimal(0),
+                    total=Decimal(100),
+                    captured_at=fill.exchange_occurred_at,
+                )
+            )
+            await unit.commit()
+        with (
+            patch.object(OutboxMessageRepository, "add_events", append_then_fail),
+            pytest.raises(RuntimeError, match="settlement publication failed"),
+        ):
+            await workflow.apply(**key, currency="USD", source_event_id=failure)
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
+            assert await unit.positions.get(position.position_id) == position
+            assert await unit.journal_entries.get(journal_id) is None
+            cash = await unit.cash_balances.get_record("cash_atomic_settlement")
+            assert cash is not None
+            assert cash.balance.total == Decimal(100)
+            assert cash.aggregate_version == 0
+
+        applied, duplicate = sorted(
+            await asyncio.gather(
+                workflow.apply(**key, currency="USD", source_event_id=source),
+                workflow.apply(**key, currency="USD", source_event_id=source),
+            ),
+            key=lambda result: result.applied,
+            reverse=True,
+        )
+        assert applied.applied
+        assert not duplicate.applied
+        assert applied.journal_entry == duplicate.journal_entry
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
+            closed = await unit.positions.get(position.position_id)
+            assert isinstance(closed, PositionV2)
+            assert closed.aggregate_version == 2
+            assert closed.quantity == closed.carrying_cost.amount == 0
+            assert closed.realized_pnl.amount == Decimal("1.10")
+            assert await unit.journal_entries.get(journal_id) == applied.journal_entry
+            cash = await unit.cash_balances.get_record("cash_atomic_settlement")
+            assert cash is not None
+            assert cash.balance.total == Decimal(102)
+            assert cash.aggregate_version == 1
+        async with engine.connect() as connection:
+            emitted = await connection.execute(
+                text(
+                    "SELECT e.event_type, e.correlation_id, e.payload = o.payload "
+                    "FROM pmrp_event.canonical_events e "
+                    "JOIN pmrp_event.outbox_messages o ON e.event_id = o.event_id "
+                    "WHERE e.causation_id = :source ORDER BY e.event_type"
+                ),
+                {"source": str(source)},
+            )
+            rows = emitted.all()
+            assert [(row[0], row[2]) for row in rows] == [
+                ("portfolio.cash_balance_changed", True),
+                ("portfolio.position_changed", True),
+            ]
+            assert rows[0][1] == rows[1][1]
+            rolled_back = await connection.execute(
+                text(
+                    "SELECT (SELECT count(*) FROM pmrp_event.canonical_events "
+                    "WHERE causation_id = :failure), "
+                    "(SELECT count(*) FROM pmrp_event.outbox_messages "
+                    "WHERE payload->'envelope'->>'causation_id' = :failure)"
+                ),
+                {"failure": str(failure)},
+            )
+            assert tuple(rolled_back.one()) == (0, 0)
     finally:
         await engine.dispose()
 

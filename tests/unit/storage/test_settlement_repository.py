@@ -12,7 +12,7 @@ from sqlalchemy.sql import ClauseElement
 
 from pmrp.schemas.identifiers import MarketId, SettlementId
 from pmrp.schemas.portfolio import Settlement, SettlementStatus
-from pmrp.storage import ConcurrencyConflictError, PersistenceTimeoutError
+from pmrp.storage import ConcurrencyConflictError, InvariantViolationError, PersistenceTimeoutError
 from pmrp.storage.models import SettlementRow
 from pmrp.storage.repositories import (
     SettlementRepository,
@@ -179,6 +179,34 @@ async def test_repository_save_updates_existing_row_and_flushes_without_commit()
     assert "status='finalized'" in sql
     assert "payout_per_unit=1.00" in sql
     assert "settlements.settlement_id = 'set_01k0000000000000000000000'" in sql
+    assert "settlements.status != 'settled'" in sql
+    assert "settlements.status != 'corrected'" in sql
+    assert "settlements.settled_at IS NULL" in sql
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payout", ["5e-19", "1e20"])
+async def test_repository_rejects_inexact_payout_before_writing(payout: str) -> None:
+    session = _FakeSession()
+    repository = SettlementRepository(session)  # type: ignore[arg-type]
+    settlement = _settlement().model_copy(update={"payout_per_unit": Decimal(payout)})
+
+    with pytest.raises(InvariantViolationError, match="represented exactly"):
+        await repository.add(settlement)
+    with pytest.raises(InvariantViolationError, match="represented exactly"):
+        await repository.save(settlement)
+    assert session.statements == []
+    assert session.flushed == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("corrected", [False, True])
+async def test_repository_reports_immutable_posted_settlement(*, corrected: bool) -> None:
+    stored = _corrected_settlement() if corrected else _settlement()
+    session = _FakeSession(results=(_FakeUpdateResult(rowcount=0), settlement_to_row(stored)))
+    repository = SettlementRepository(session)  # type: ignore[arg-type]
+    with pytest.raises(InvariantViolationError, match="immutable"):
+        await repository.save(stored)
 
 
 @pytest.mark.asyncio

@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
-from sqlalchemy import Select, Update, desc, select, update
+from decimal import Context, Decimal, InvalidOperation
+
+from sqlalchemy import Select, Update, desc, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pmrp.schemas.identifiers import MarketId, OutcomeId, SettlementId
 from pmrp.schemas.portfolio import Settlement, SettlementStatus
-from pmrp.storage.errors import ConcurrencyConflictError, classify_storage_error
+from pmrp.storage.errors import (
+    ConcurrencyConflictError,
+    InvariantViolationError,
+    classify_storage_error,
+)
 from pmrp.storage.models import SettlementRow
 
 _SETTLEMENT_ID_MAX_LENGTH = 128
 _EXCHANGE_MAX_LENGTH = 64
 _DEFAULT_LIST_LIMIT = 500
 _MAX_LIST_LIMIT = 5_000
+_PAYOUT_QUANTUM = Decimal("1e-18")
 
 
 class SettlementRepository:
@@ -83,15 +90,31 @@ class SettlementRepository:
         return await self._many(statement)
 
     async def save(self, settlement: Settlement) -> None:
-        """Update one settlement lifecycle row and flush without committing."""
+        """Update a pending lifecycle row. Posted terms require a new correction."""
 
         statement = (
             update(SettlementRow)
-            .where(SettlementRow.settlement_id == str(settlement.settlement_id))
+            .where(
+                SettlementRow.settlement_id == str(settlement.settlement_id),
+                SettlementRow.status != SettlementStatus.SETTLED.value,
+                or_(
+                    SettlementRow.status != SettlementStatus.CORRECTED.value,
+                    SettlementRow.settled_at.is_(None),
+                ),
+            )
             .values(**_settlement_row_values(settlement))
         )
         row_count = await self._execute_update(statement)
         if row_count != 1:
+            stored = await self.get(settlement.settlement_id)
+            if stored is not None and (
+                stored.status is SettlementStatus.SETTLED
+                or (stored.status is SettlementStatus.CORRECTED and stored.settled_at is not None)
+            ):
+                raise InvariantViolationError(
+                    "posted settlement is immutable; append a correction",
+                    context={"settlement_id": str(settlement.settlement_id)},
+                )
             raise ConcurrencyConflictError(
                 "settlement update conflict",
                 retryable=True,
@@ -157,6 +180,18 @@ def settlement_from_row(row: SettlementRow) -> Settlement:
 
 
 def _settlement_row_values(settlement: Settlement) -> dict[str, object]:
+    payout = settlement.payout_per_unit
+    if payout is not None:
+        try:
+            representable = payout == payout.quantize(
+                _PAYOUT_QUANTUM, context=Context(prec=38, traps=[InvalidOperation])
+            )
+        except InvalidOperation:
+            representable = False
+        if not representable:
+            raise InvariantViolationError(
+                "settlement payout cannot be represented exactly in storage"
+            )
     return {
         "settlement_id": str(settlement.settlement_id),
         "market_id": str(settlement.market_id),
