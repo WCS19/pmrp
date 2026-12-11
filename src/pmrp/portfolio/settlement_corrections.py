@@ -15,11 +15,12 @@ from pmrp.portfolio.settlement import (
     derive_settlement_journal_entry_id,
 )
 from pmrp.schemas.events import PositionChangedEvent, PositionChangedEventV2
-from pmrp.schemas.identifiers import EventId
+from pmrp.schemas.identifiers import EventId, SettlementId
 from pmrp.schemas.numeric import Money
 from pmrp.schemas.portfolio import (
     AccountingJournalEntry,
     JournalLine,
+    Position,
     PositionV2,
     Settlement,
     SettlementStatus,
@@ -59,6 +60,27 @@ class SettlementCorrectionProjection:
     correction: SettlementPayoutCorrection
 
 
+@dataclass(frozen=True, slots=True)
+class _PostedPayoutHistory:
+    position: Position | PositionV2
+    previous: SettlementPosting
+    proceeds: Decimal
+    previous_realized: Decimal
+    settlement_ids: frozenset[SettlementId]
+
+
+def validate_settlement_payout_history(
+    *,
+    original: SettlementPosting,
+    original_position_event: PositionChangedEvent | PositionChangedEventV2,
+    prior_corrections: tuple[SettlementPosting, ...],
+) -> None:
+    """Reject invalid historical postings before acknowledging a redelivery."""
+
+    with localcontext(ledger_arithmetic_context()):
+        _read_posted_history(original, original_position_event, prior_corrections)
+
+
 def calculate_settlement_payout_correction(
     *,
     original: SettlementPosting,
@@ -68,6 +90,41 @@ def calculate_settlement_payout_correction(
 ) -> SettlementPayoutCorrection:
     """Calculate a payout-only delta from a contiguous history of actual postings."""
 
+    with localcontext(ledger_arithmetic_context()):
+        history = _read_posted_history(original, original_position_event, prior_corrections)
+        position = history.position
+        currency = position.realized_pnl.currency
+        _validate_correction_successor(history.previous.settlement, corrected_settlement)
+        if corrected_settlement.settlement_id in history.settlement_ids:
+            raise PortfolioProjectionError("settlement correction history repeats a settlement")
+        payout = corrected_settlement.payout_per_unit
+        assert payout is not None
+        require_ledger_amount(payout, "corrected payout per unit")
+        corrected_proceeds = (
+            position.quantity * payout
+            if position.outcome_id in corrected_settlement.winning_outcome_ids
+            else _ZERO
+        )
+        require_ledger_amount(corrected_proceeds, "corrected settlement proceeds")
+        delta = corrected_proceeds - history.proceeds
+        require_ledger_amount(delta, "settlement payout correction")
+        money_delta = Money(amount=delta, currency=currency)
+    return SettlementPayoutCorrection(
+        original_journal_entry_id=original.journal.journal_entry_id,
+        previous_journal_entry_id=history.previous.journal.journal_entry_id,
+        original_position_event_id=original_position_event.envelope.event_id,
+        original_position_schema_version=original_position_event.envelope.schema_version,
+        cash_delta=money_delta,
+        realized_pnl_delta=money_delta,
+        previous_realized_pnl=Money(amount=history.previous_realized, currency=currency),
+    )
+
+
+def _read_posted_history(
+    original: SettlementPosting,
+    original_position_event: PositionChangedEvent | PositionChangedEventV2,
+    prior_corrections: tuple[SettlementPosting, ...],
+) -> _PostedPayoutHistory:
     event = original_position_event
     position = event.previous_position
     settled_position = event.current_position
@@ -89,79 +146,55 @@ def calculate_settlement_payout_correction(
         raise PortfolioProjectionError("cannot verify the original settlement position history")
 
     currency = position.realized_pnl.currency
-    with localcontext(ledger_arithmetic_context()):
-        require_ledger_amount(position.quantity, "recorded settlement quantity")
-        recorded = _posting_amounts(
-            original,
-            journal_id=derive_settlement_journal_entry_id(position, settlement),
+    require_ledger_amount(position.quantity, "recorded settlement quantity")
+    recorded = _posting_amounts(
+        original,
+        journal_id=derive_settlement_journal_entry_id(position, settlement),
+        currency=currency,
+    )
+    require_ledger_amount(position.realized_pnl.amount, "pre-settlement realized PnL")
+    require_ledger_amount(settled_position.realized_pnl.amount, "post-settlement realized PnL")
+    if (
+        settled_position.realized_pnl.currency != currency
+        or settled_position.realized_pnl.amount - position.realized_pnl.amount
+        != -recorded[ACCOUNT_SETTLEMENT_PNL]
+    ):
+        raise PortfolioProjectionError("original journal does not match posted realized PnL")
+    if isinstance(event, PositionChangedEventV2):
+        assert event.previous_position is not None
+        basis = event.previous_position.carrying_cost.amount
+        require_ledger_amount(basis, "recorded carrying cost")
+        signed_basis = basis if position.quantity > 0 else -basis
+        if recorded[ACCOUNT_POSITION_COST] != -signed_basis:
+            raise PortfolioProjectionError("original journal did not clear verified basis")
+
+    proceeds = recorded[ACCOUNT_CASH]
+    previous = original
+    seen_settlement_ids = {original.settlement.settlement_id}
+    for posting in prior_corrections:
+        _validate_correction_successor(previous.settlement, posting.settlement)
+        if posting.settlement.settlement_id in seen_settlement_ids:
+            raise PortfolioProjectionError("settlement correction history repeats a settlement")
+        seen_settlement_ids.add(posting.settlement.settlement_id)
+        amounts = _posting_amounts(
+            posting,
+            journal_id=derive_settlement_correction_journal_entry_id(
+                original_position=position,
+                previous_settlement=previous.settlement,
+                corrected_settlement=posting.settlement,
+            ),
             currency=currency,
         )
-        require_ledger_amount(position.realized_pnl.amount, "pre-settlement realized PnL")
-        require_ledger_amount(settled_position.realized_pnl.amount, "post-settlement realized PnL")
-        if (
-            settled_position.realized_pnl.currency != currency
-            or settled_position.realized_pnl.amount - position.realized_pnl.amount
-            != -recorded[ACCOUNT_SETTLEMENT_PNL]
-        ):
-            raise PortfolioProjectionError("original journal does not match posted realized PnL")
-        if isinstance(event, PositionChangedEventV2):
-            assert event.previous_position is not None
-            basis = event.previous_position.carrying_cost.amount
-            require_ledger_amount(basis, "recorded carrying cost")
-            signed_basis = basis if position.quantity > 0 else -basis
-            if recorded[ACCOUNT_POSITION_COST] != -signed_basis:
-                raise PortfolioProjectionError("original journal did not clear verified basis")
+        if amounts[ACCOUNT_POSITION_COST]:
+            raise PortfolioProjectionError("prior payout correction changed position cost")
+        proceeds += amounts[ACCOUNT_CASH]
+        require_ledger_amount(proceeds, "previous settlement proceeds")
+        previous = posting
 
-        proceeds = recorded[ACCOUNT_CASH]
-        previous = original
-        seen_settlement_ids = {original.settlement.settlement_id}
-        for posting in prior_corrections:
-            _validate_correction_successor(previous.settlement, posting.settlement)
-            if posting.settlement.settlement_id in seen_settlement_ids:
-                raise PortfolioProjectionError("settlement correction history repeats a settlement")
-            seen_settlement_ids.add(posting.settlement.settlement_id)
-            amounts = _posting_amounts(
-                posting,
-                journal_id=derive_settlement_correction_journal_entry_id(
-                    original_position=position,
-                    previous_settlement=previous.settlement,
-                    corrected_settlement=posting.settlement,
-                ),
-                currency=currency,
-            )
-            if amounts[ACCOUNT_POSITION_COST]:
-                raise PortfolioProjectionError("prior payout correction changed position cost")
-            proceeds += amounts[ACCOUNT_CASH]
-            require_ledger_amount(proceeds, "previous settlement proceeds")
-            previous = posting
-
-        _validate_correction_successor(previous.settlement, corrected_settlement)
-        if corrected_settlement.settlement_id in seen_settlement_ids:
-            raise PortfolioProjectionError("settlement correction history repeats a settlement")
-        payout = corrected_settlement.payout_per_unit
-        assert payout is not None
-        require_ledger_amount(payout, "corrected payout per unit")
-        corrected_proceeds = (
-            position.quantity * payout
-            if position.outcome_id in corrected_settlement.winning_outcome_ids
-            else _ZERO
-        )
-        require_ledger_amount(corrected_proceeds, "corrected settlement proceeds")
-        delta = corrected_proceeds - proceeds
-        require_ledger_amount(delta, "settlement payout correction")
-        money_delta = Money(amount=delta, currency=currency)
-        previous_realized = settled_position.realized_pnl.amount + (
-            proceeds - recorded[ACCOUNT_CASH]
-        )
-        require_ledger_amount(previous_realized, "previous realized PnL")
-    return SettlementPayoutCorrection(
-        original_journal_entry_id=journal.journal_entry_id,
-        previous_journal_entry_id=previous.journal.journal_entry_id,
-        original_position_event_id=event.envelope.event_id,
-        original_position_schema_version=event.envelope.schema_version,
-        cash_delta=money_delta,
-        realized_pnl_delta=money_delta,
-        previous_realized_pnl=Money(amount=previous_realized, currency=currency),
+    previous_realized = settled_position.realized_pnl.amount + (proceeds - recorded[ACCOUNT_CASH])
+    require_ledger_amount(previous_realized, "previous realized PnL")
+    return _PostedPayoutHistory(
+        position, previous, proceeds, previous_realized, frozenset(seen_settlement_ids)
     )
 
 

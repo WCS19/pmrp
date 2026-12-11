@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+import pmrp.portfolio.settlement_accounting as settlement_accounting
 from pmrp.clock import FrozenClock
 from pmrp.events import (
     DeterministicEventIdentifierGenerator,
@@ -23,6 +24,7 @@ from pmrp.portfolio import (
     PortfolioEventFactory,
     PortfolioProjectionError,
     SettlementAccountingWorkflow,
+    SettlementCorrectionWorkflow,
     apply_settlement_correction_once,
     apply_settlement_once,
     apply_settlement_to_position,
@@ -396,6 +398,94 @@ async def test_settlement_workflow_posts_zero_cash_without_cash_projection() -> 
     assert position_event.previous_position == position
     unit.positions.save.assert_awaited_once_with(
         position_event.current_position, expected_version=position.aggregate_version
+    )
+
+
+@pytest.mark.asyncio
+async def test_correction_workflow_checks_latest_posted_history_and_idempotency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    initial = _verified_position(quantity="3", average_entry_price="0.33", carrying_cost="1")
+    original = _settlement(winning_outcome_ids=("out_no",), payout_per_unit="1")
+    corrected = _corrected_settlement(winning_outcome_ids=("out_no",), payout_per_unit="1")
+    sibling = _corrected_settlement(
+        settlement_id="set_settlement_correction_sibling",
+        winning_outcome_ids=("out_no",),
+        payout_per_unit="1",
+    )
+    closed = apply_settlement_to_position_v2(
+        position=initial, settlement=original, currency="USD"
+    ).position
+    factory = _portfolio_event_factory()
+    event = factory.build_position_changed_event_v2(
+        current_position=closed, previous_position=initial, causation_id=SOURCE_EVENT_ID
+    )
+    journal = build_settlement_journal_entry_v2(
+        position=initial,
+        settlement=original,
+        currency="USD",
+        source_event_id=SOURCE_EVENT_ID,
+        created_at=CREATED_AT,
+    )
+    _, unit = _settlement_workflow(stored_position=closed, settlement=original)
+    unit.canonical_events.get_position_change = AsyncMock(return_value=event)
+    settlements = {item.settlement_id: item for item in (original, corrected, sibling)}
+    unit.settlements.get.side_effect = settlements.get
+    unit.settlements.list_corrections = AsyncMock(
+        side_effect=lambda settlement_id, **_: (
+            (corrected, sibling) if settlement_id == original.settlement_id else ()
+        )
+    )
+    posted = {journal.journal_entry_id: journal}
+    unit.journal_entries.get.side_effect = posted.get
+    workflow = SettlementCorrectionWorkflow(lambda: unit, factory, FrozenClock(CREATED_AT))
+    source = EventId("evt_correction_workflow")
+
+    async def apply(settlement: Settlement) -> AccountingJournalEntry:
+        result = await workflow.apply(
+            position_id=closed.position_id,
+            original_settlement_id=original.settlement_id,
+            original_position_event_id=event.envelope.event_id,
+            corrected_settlement_id=settlement.settlement_id,
+            source_event_id=source,
+        )
+        return result.journal_entry
+
+    correction = await apply(corrected)
+    posted[correction.journal_entry_id] = correction
+    (corrected_position,) = unit.positions.save.await_args.args
+    unit.positions.get_for_update.return_value = corrected_position
+    assert await apply(corrected) == correction
+    with pytest.raises(PortfolioProjectionError, match="history is not contiguous"):
+        await apply(sibling)
+    with monkeypatch.context() as limits:
+        limits.setattr(settlement_accounting, "_MAX_CORRECTION_STEPS", 1)
+        assert await apply(corrected) == correction
+        with pytest.raises(PortfolioProjectionError, match="history is at capacity"):
+            await apply(sibling)
+    posted[correction.journal_entry_id] = correction.model_copy(
+        update={"reference_id": sibling.settlement_id}
+    )
+    with pytest.raises(PortfolioProjectionError, match="lineage does not match"):
+        await apply(corrected)
+    posted[correction.journal_entry_id] = correction
+    sibling_journal_id = derive_settlement_correction_journal_entry_id(
+        original_position=initial, previous_settlement=original, corrected_settlement=sibling
+    )
+    posted[sibling_journal_id] = correction.model_copy(
+        update={"journal_entry_id": sibling_journal_id, "reference_id": sibling.settlement_id}
+    )
+    with pytest.raises(PortfolioProjectionError, match="ambiguous postings"):
+        await apply(corrected)
+    unit.commit.assert_awaited_once()
+    unit.journal_entries.add.assert_awaited_once_with(correction)
+    (position_event,) = unit.canonical_events.add_events.await_args.args[0]
+    assert (
+        position_event.envelope.attributes["original_position_event_id"] == event.envelope.event_id
+    )
+    assert (
+        position_event.envelope.attributes["previous_settlement_journal_id"]
+        == journal.journal_entry_id
     )
 
 

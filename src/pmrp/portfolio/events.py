@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from pmrp.events import EventFactory
@@ -82,6 +83,7 @@ class PortfolioEventFactory:
         source_fill_id: FillId | None = None,
         correlation_id: CorrelationId | None = None,
         causation_id: CausationRef | None = None,
+        attributes: Mapping[str, object] | None = None,
     ) -> PositionChangedEventV2:
         """Build the position event that includes verified carrying cost."""
 
@@ -96,6 +98,7 @@ class PortfolioEventFactory:
                 account_id=current_position.account_id,
                 correlation_id=correlation_id,
                 causation_id=causation_id,
+                attributes=attributes,
             ),
             previous_position=previous_position,
             current_position=current_position,
