@@ -1,6 +1,7 @@
 """Paper fill planning stays deterministic and fail-closed."""
 
 import ast
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, Inexact, localcontext
 from pathlib import Path
@@ -31,8 +32,8 @@ def test_ioc_uses_each_visible_price_level_and_cancels_the_remainder() -> None:
     with localcontext() as context:
         context.prec = 2
         context.traps[Inexact] = True
-        result = planner.plan(order, snapshot)
-    assert result == planner.plan(order, snapshot)
+        result = planner.plan(order, snapshot, claimed_plan=None)
+    assert result == planner.plan(order, snapshot, claimed_plan=None)
     assert result.cancelled_quantity == Decimal("1")
     assert [(fill.price, fill.quantity) for fill in result.fills] == [
         (Decimal("0.40"), Decimal("1")),
@@ -52,20 +53,36 @@ def test_ioc_uses_each_visible_price_level_and_cancels_the_remainder() -> None:
 def test_fok_does_not_post_partial_depth() -> None:
     planner = _planner()
     order = _order(time_in_force=TimeInForce.FOK)
-    rejected = planner.plan(order, _book())
+    rejected = planner.plan(order, _book(), claimed_plan=None)
     assert rejected.fills == ()
     assert rejected.cancelled_quantity == order.quantity
     full_order = _order(time_in_force=TimeInForce.FOK, quantity=Decimal("3"))
-    filled = planner.plan(full_order, _book())
+    filled = planner.plan(full_order, _book(), claimed_plan=None)
     assert len(filled.fills) == 2
     assert filled.cancelled_quantity == 0
 
 
 def test_sell_uses_bids_and_obeys_the_limit() -> None:
     order = _order(side=Side.SELL, limit_price=Decimal("0.30"))
-    result = _planner().plan(order, _book())
+    result = _planner().plan(order, _book(), claimed_plan=None)
     assert [fill.price for fill in result.fills] == [Decimal("0.30")]
     assert result.cancelled_quantity == Decimal("3")
+
+
+def test_changed_inputs_cannot_reuse_fill_ids_or_replace_a_claimed_plan() -> None:
+    order = _order()
+    planner = _planner()
+    original_book = _book()
+    original = planner.plan(order, original_book, claimed_plan=None)
+    changed_book = _book(asks=(OrderBookLevel(price="0.35", quantity="4"),))
+    changed = planner.plan(order, changed_book, claimed_plan=None)
+    later = replace(planner, clock=FrozenClock(NOW + timedelta(seconds=1)))
+    delayed = later.plan(order, original_book, claimed_plan=None)
+    assert original.fills[0].fill_id != changed.fills[0].fill_id
+    assert original.fills[0].fill_id != delayed.fills[0].fill_id
+    assert later.plan(order, changed_book, claimed_plan=original) is original
+    with pytest.raises(SimulationInputError, match="belongs to a different approval"):
+        later.plan(_order(quantity=Decimal("5")), changed_book, claimed_plan=original)
 
 
 @pytest.mark.parametrize(
@@ -83,7 +100,7 @@ def test_paper_rejects_orders_outside_its_approval_or_execution_scope(
     overrides: dict[str, object], reason: str
 ) -> None:
     with pytest.raises(SimulationInputError) as failure:
-        _planner().plan(_order(**overrides), _book())
+        _planner().plan(_order(**overrides), _book(), claimed_plan=None)
     assert failure.value.reason_code == reason
 
 
@@ -99,18 +116,19 @@ def test_paper_rejects_orders_outside_its_approval_or_execution_scope(
 )
 def test_paper_rejects_unusable_books(overrides: dict[str, object], reason: str) -> None:
     with pytest.raises(SimulationInputError) as failure:
-        _planner().plan(_order(), _book(**overrides))
+        _planner().plan(_order(), _book(**overrides), claimed_plan=None)
     assert failure.value.reason_code == reason
 
 
 def test_paper_rejects_unapproved_objects_and_unpostable_amounts() -> None:
     planner = _planner()
     with pytest.raises(SimulationInputError, match="requires an approved order"):
-        planner.plan(cast("ApprovedOrder", object()), _book())
+        planner.plan(cast("ApprovedOrder", object()), _book(), claimed_plan=None)
     with pytest.raises(PortfolioProjectionError, match="paper fill notional exceeds ledger scale"):
         planner.plan(
             _order(quantity=Decimal("1e-18")),
             _book(bids=(), asks=(OrderBookLevel(price="0.5", quantity="1"),)),
+            claimed_plan=None,
         )
 
 
