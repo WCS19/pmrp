@@ -56,6 +56,23 @@ def reporting_average(carrying_cost: Decimal, *, open_quantity: Decimal) -> Deci
     return _ledger_decimal(units)
 
 
+def reporting_average_from_notional(notional: Decimal, *, quantity: Decimal) -> Decimal | None:
+    """Round only the price when a bounded sequence's exact notional can exceed one ledger field."""
+
+    opened = _ledger_units(quantity, "filled quantity")
+    if not notional.is_finite() or notional < 0:
+        raise PortfolioProjectionError("reporting notional must be a finite nonnegative Decimal")
+    if not opened:
+        if notional:
+            raise PortfolioProjectionError("zero filled quantity must have zero reporting notional")
+        return None
+    numerator, denominator = notional.as_integer_ratio()
+    units = _round_half_even(numerator * _UNITS_PER_CURRENCY**2, denominator * opened)
+    if units > _MAX_UNITS:
+        raise PortfolioProjectionError("reporting average exceeds ledger precision")
+    return _ledger_decimal(units)
+
+
 def require_ledger_amount(value: Decimal, field_name: str) -> None:
     """Reject a signed amount that cannot fit the ledger without rounding."""
 

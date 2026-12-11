@@ -11,12 +11,32 @@ import pytest
 
 import pmrp.paper
 from pmrp.clock import FrozenClock
+from pmrp.events import (
+    DeterministicEventIdentifierGenerator,
+    EventFactory,
+    default_event_type_registry,
+)
 from pmrp.paper import PaperFillPlanner
+from pmrp.paper.lifecycle import PaperOrderLifecycle
 from pmrp.portfolio import PortfolioProjectionError
-from pmrp.schemas.enums import LiquidityRole, OrderType, Side, TimeInForce
+from pmrp.schemas.enums import (
+    LiquidityRole,
+    OrderStatus,
+    OrderType,
+    RiskDecisionStatus,
+    Side,
+    TimeInForce,
+)
+from pmrp.schemas.events import (
+    RISK_APPROVED_EVENT_TYPE,
+    OrderFilledEvent,
+    OrderPartiallyFilledEvent,
+    RiskApprovedEvent,
+)
 from pmrp.schemas.identifiers import AccountId
 from pmrp.schemas.market_data import OrderBookLevel, OrderBookSnapshot
 from pmrp.schemas.orders import ApprovedOrder
+from pmrp.schemas.risk import RiskDecision, RiskRuleResult
 from pmrp.simulation.errors import SimulationInputError
 from pmrp.simulation.fee_models import FeeRule, FeeTableModel
 
@@ -83,6 +103,86 @@ def test_changed_inputs_cannot_reuse_fill_ids_or_replace_a_claimed_plan() -> Non
     assert later.plan(order, changed_book, claimed_plan=original) is original
     with pytest.raises(SimulationInputError, match="belongs to a different approval"):
         later.plan(_order(quantity=Decimal("5")), changed_book, claimed_plan=original)
+
+
+@pytest.mark.parametrize(
+    ("quantity", "final_status"),
+    [(Decimal("3"), OrderStatus.FILLED), (Decimal("4"), OrderStatus.CANCELLED)],
+)
+def test_paper_order_projects_complete_history_and_fill_lineage(
+    quantity: Decimal,
+    final_status: OrderStatus,
+) -> None:
+    order = _order(quantity=quantity)
+    plan = _planner().plan(order, _book(), claimed_plan=None)
+    factory = _event_factory()
+    approval = _approved_event(order, factory)
+    outcome = PaperOrderLifecycle(factory).project(approval, plan)
+
+    assert outcome.order.filled_quantity == 3
+    assert outcome.order.remaining_quantity == quantity - 3
+    assert outcome.order.status is final_status
+    assert outcome.order.average_fill_price == Decimal("0.466666666666666667")
+    assert tuple(t.aggregate_version_after for t in outcome.transitions) == tuple(
+        range(1, outcome.order.aggregate_version + 1)
+    )
+    assert isinstance(outcome.fill_events[0], OrderPartiallyFilledEvent)
+    if final_status is OrderStatus.FILLED:
+        assert isinstance(outcome.fill_events[-1], OrderFilledEvent)
+    else:
+        assert outcome.transitions[-1].reason_code == "paper_ioc_remainder"
+    for event, fill in zip(outcome.fill_events, plan.fills, strict=True):
+        assert event.fill == fill
+        assert event.envelope.causation_id == approval.envelope.event_id
+        assert event.envelope.attributes["execution_mode"] == "paper"
+        assert event.transition.source_event_id == event.envelope.event_id
+
+
+def test_paper_lifecycle_requires_actual_risk_terms_and_balanced_quantities() -> None:
+    order = _order()
+    factory = _event_factory()
+    approval = _approved_event(order, factory)
+    plan = _planner().plan(order, _book(), claimed_plan=None)
+    lifecycle = PaperOrderLifecycle(factory)
+    wrong_decision = approval.decision.model_copy(update={"approved_quantity": Decimal("3")})
+    with pytest.raises(SimulationInputError, match="does not match the approved order"):
+        lifecycle.project(approval.model_copy(update={"decision": wrong_decision}), plan)
+    with pytest.raises(SimulationInputError, match="quantities do not account"):
+        lifecycle.project(approval, replace(plan, cancelled_quantity=Decimal("0")))
+    future_event = approval.envelope.model_copy(update={"occurred_at": NOW + timedelta(seconds=1)})
+    with pytest.raises(SimulationInputError, match="does not match the approved order"):
+        lifecycle.project(approval.model_copy(update={"envelope": future_event}), plan)
+    with pytest.raises(SimulationInputError, match="does not match the plan evidence"):
+        lifecycle.project(approval, replace(plan, snapshot_hash="sha256:changed"))
+
+
+def test_unfilled_fok_publishes_no_fill_and_retains_terminal_history() -> None:
+    order = _order(time_in_force=TimeInForce.FOK)
+    factory = _event_factory()
+    plan = _planner().plan(order, _book(), claimed_plan=None)
+    outcome = PaperOrderLifecycle(factory).project(_approved_event(order, factory), plan)
+    assert outcome.fill_events == ()
+    assert outcome.order.status is OrderStatus.CANCELLED
+    assert outcome.order.remaining_quantity == order.quantity
+    assert outcome.order.average_fill_price is None
+    assert outcome.snapshot_hash == plan.snapshot_hash
+    assert outcome.transitions[-1].reason_code == "paper_fok_unfilled"
+
+
+def test_order_reporting_average_works_when_cumulative_notional_is_wider_than_the_ledger() -> None:
+    order = _order(quantity=Decimal("6e19"), limit_price=Decimal("3"))
+    book = _book(
+        bids=(),
+        asks=(
+            OrderBookLevel(price="2", quantity="3e19"),
+            OrderBookLevel(price="3", quantity="3e19"),
+        ),
+    )
+    factory = _event_factory()
+    plan = _planner().plan(order, book, claimed_plan=None)
+    outcome = PaperOrderLifecycle(factory).project(_approved_event(order, factory), plan)
+    assert outcome.order.status is OrderStatus.FILLED
+    assert outcome.order.average_fill_price == Decimal("2.5")
 
 
 @pytest.mark.parametrize(
@@ -159,6 +259,50 @@ def _planner() -> PaperFillPlanner:
             FeeRule("kalshi", LiquidityRole.TAKER, fixed_fee=Decimal("0.01"))
         ),
     )
+
+
+def _event_factory() -> EventFactory:
+    return EventFactory(
+        clock=FrozenClock(NOW),
+        registry=default_event_type_registry(),
+        identifier_generator=DeterministicEventIdentifierGenerator(),
+    )
+
+
+def _approved_event(order: ApprovedOrder, factory: EventFactory) -> RiskApprovedEvent:
+    decision = RiskDecision(
+        risk_decision_id=order.risk_decision_id,
+        intent_id=order.intent_id,
+        status=RiskDecisionStatus.APPROVED,
+        evaluated_at=order.approved_at,
+        input_snapshot_id="snapshot_paper_order",
+        rule_results=(
+            RiskRuleResult(
+                rule_id="rule_paper_test",
+                rule_version="1",
+                passed=True,
+                reason_code="paper_test_passed",
+                evaluated_at=order.approved_at,
+            ),
+        ),
+        approved_quantity=order.quantity,
+        approved_limit_price=order.limit_price,
+        approval_expires_at=order.approval_expires_at,
+        configuration_hash="test-paper-configuration",
+        correlation_id=order.correlation_id,
+    )
+    envelope = factory.create_envelope(
+        event_type=RISK_APPROVED_EVENT_TYPE,
+        producer="risk",
+        occurred_at=order.approved_at,
+        exchange=order.exchange,
+        account_id=order.account_id,
+        market_id=order.market_id,
+        strategy_id=order.strategy_id,
+        order_id=order.order_id,
+        correlation_id=order.correlation_id,
+    )
+    return RiskApprovedEvent(envelope=envelope, decision=decision, approved_order=order)
 
 
 def _order(**overrides: object) -> ApprovedOrder:

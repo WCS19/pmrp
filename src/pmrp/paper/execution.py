@@ -17,8 +17,8 @@ from pmrp.schemas.orders import ApprovedOrder, Fill
 from pmrp.schemas.serialization import canonical_sha256
 from pmrp.schemas.time import parse_utc_datetime
 from pmrp.simulation.errors import SimulationInputError
-from pmrp.simulation.fee_models import FeeEstimate, FeeModel
-from pmrp.simulation.fill_models import SimulatedFillComponent, TouchFillModel
+from pmrp.simulation.fee_models import FeeModel
+from pmrp.simulation.fill_models import TouchFillModel
 from pmrp.simulation.order_book import is_crossed
 
 _MAX_DEPTH: Final = 1024
@@ -123,34 +123,30 @@ class PaperFillPlanner:
                     raise _invalid("paper_fee_mismatch", "paper fee result does not match the fill")
                 require_ledger_amount(fee.fee_amount, "paper fill fee")
                 require_ledger_amount(fee.rebate_amount, "paper fill rebate")
+                draft = Fill(
+                    fill_id=FillId("fill_paper_unassigned"),
+                    exchange_fill_id="paper-unassigned",
+                    order_id=order.order_id,
+                    client_order_id=order.client_order_id,
+                    exchange=order.exchange,
+                    account_id=order.account_id,
+                    market_id=order.market_id,
+                    contract_id=order.contract_id,
+                    outcome_id=order.outcome_id,
+                    side=order.side,
+                    price=price,
+                    quantity=quantity,
+                    liquidity_role=component.liquidity_role,
+                    fee=Money(amount=fee.fee_amount, currency=fee.currency),
+                    rebate=Money(amount=fee.rebate_amount, currency=fee.currency),
+                    exchange_occurred_at=now,
+                    received_at=now,
+                )
                 fill_id = _paper_fill_id(
-                    component,
-                    fee,
-                    index=index,
-                    approval_hash=approval_hash,
-                    snapshot_hash=snapshot_hash,
-                    executed_at=now,
+                    draft, index=index, approval_hash=approval_hash, snapshot_hash=snapshot_hash
                 )
                 fills.append(
-                    Fill(
-                        fill_id=fill_id,
-                        exchange_fill_id=str(fill_id),
-                        order_id=order.order_id,
-                        client_order_id=order.client_order_id,
-                        exchange=order.exchange,
-                        account_id=order.account_id,
-                        market_id=order.market_id,
-                        contract_id=order.contract_id,
-                        outcome_id=order.outcome_id,
-                        side=order.side,
-                        price=price,
-                        quantity=quantity,
-                        liquidity_role=component.liquidity_role,
-                        fee=Money(amount=fee.fee_amount, currency=fee.currency),
-                        rebate=Money(amount=fee.rebate_amount, currency=fee.currency),
-                        exchange_occurred_at=now,
-                        received_at=now,
-                    )
+                    draft.model_copy(update={"fill_id": fill_id, "exchange_fill_id": str(fill_id)})
                 )
         return PaperFillPlan(
             order.order_id,
@@ -200,28 +196,38 @@ class PaperFillPlanner:
                 raise _invalid("paper_book_stale", "paper book is stale or future-dated")
 
 
+def validate_paper_fill_plan(plan: PaperFillPlan) -> None:
+    """Verify that each fill commits to the plan's immutable market evidence."""
+
+    for index, fill in enumerate(plan.fills):
+        expected = _paper_fill_id(
+            fill, index=index, approval_hash=plan.approval_hash, snapshot_hash=plan.snapshot_hash
+        )
+        if (
+            fill.fill_id != expected
+            or fill.exchange_fill_id != str(expected)
+            or fill.exchange_occurred_at != plan.evaluated_at
+            or fill.received_at != plan.evaluated_at
+        ):
+            raise _invalid(
+                "paper_fill_plan_mismatch", "paper fill does not match the plan evidence"
+            )
+
+
 def _paper_fill_id(
-    component: SimulatedFillComponent,
-    fee: FeeEstimate,
+    fill: Fill,
     *,
     index: int,
     approval_hash: str,
     snapshot_hash: str,
-    executed_at: datetime,
 ) -> FillId:
     digest = canonical_sha256(
         {
             "schema": "pmrp.paper.fill.v1",
             "approval_hash": approval_hash,
             "snapshot_hash": snapshot_hash,
-            "executed_at": executed_at,
             "component": index,
-            "price": component.price,
-            "quantity": component.quantity,
-            "liquidity_role": component.liquidity_role,
-            "fee": fee.fee_amount,
-            "rebate": fee.rebate_amount,
-            "currency": fee.currency,
+            "fill": fill.model_dump(exclude={"fill_id", "exchange_fill_id"}),
         }
     ).removeprefix("sha256:")
     return FillId(f"fill_paper_{digest[:32]}")
