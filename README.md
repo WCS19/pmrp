@@ -5,6 +5,8 @@ simulation, paper trading, shadow trading, and carefully gated live execution.
 
 The project is governed by the documents in `docs/`. Architecture decisions are
 recorded in `docs/adr/`.
+See the [accounting guide](docs/ACCOUNTING_GUIDE.md) for posting, reconciliation,
+and legacy position verification procedures.
 
 ## Local Setup
 
