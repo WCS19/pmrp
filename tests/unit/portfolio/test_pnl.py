@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from decimal import Context, Decimal, Inexact, localcontext
+from decimal import Context, Decimal, DefaultContext, Inexact, localcontext
 
 import pytest
 
@@ -29,7 +29,9 @@ OCCURRED_AT = datetime(2026, 9, 25, 14, 5, tzinfo=UTC)
 CREATED_AT = datetime(2026, 9, 25, 14, 5, 1, tzinfo=UTC)
 
 
-def test_exact_pnl_retains_ledger_digits_and_versions_new_replay_output() -> None:
+def test_exact_pnl_retains_ledger_digits_and_versions_new_replay_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     realized = Decimal("10000000000000000000.000000000000000001")
     with localcontext(Context(prec=80)):
         journal = _journal(lines=_pnl_lines(realized=realized, fees=Decimal(0), rebates=Decimal(0)))
@@ -39,6 +41,8 @@ def test_exact_pnl_retains_ledger_digits_and_versions_new_replay_output() -> Non
     with localcontext() as context:
         context.prec = 4
         context.traps[Inexact] = True
+        monkeypatch.setattr(DefaultContext, "Emax", 0)
+        monkeypatch.setattr(DefaultContext, "Emin", 0)
         exact = build_journal_pnl_attribution(
             journal_entries=(journal,),
             currency="USD",

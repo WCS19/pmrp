@@ -321,7 +321,16 @@ class PnlAttribution(CanonicalModel):
             raise ValueError(msg)
 
         if self.calculation_version == EXACT_JOURNAL_PNL_ATTRIBUTION_VERSION:
-            ledger = Context(prec=38, traps=[Inexact, InvalidOperation])
+            ledger = Context(
+                prec=38,
+                rounding=ROUND_HALF_EVEN,
+                Emin=-18,
+                Emax=19,
+                capitals=1,
+                clamp=0,
+                flags=[],
+                traps=[Inexact, InvalidOperation],
+            )
             try:
                 for money in money_components:
                     if money is not None:
@@ -330,7 +339,17 @@ class PnlAttribution(CanonicalModel):
                 raise ValueError(
                     "exact PnL components must fit the ledger without rounding"
                 ) from exc
-            with localcontext(Context(prec=80, traps=[Inexact, InvalidOperation])):
+            exact_sum = Context(
+                prec=80,
+                rounding=ROUND_HALF_EVEN,
+                Emin=-80,
+                Emax=80,
+                capitals=1,
+                clamp=0,
+                flags=[],
+                traps=[Inexact, InvalidOperation],
+            )
+            with localcontext(exact_sum):
                 expected_total = self._component_total()
         else:
             expected_total = self._component_total()
