@@ -55,6 +55,38 @@ def test_v2_journal_retains_partial_basis_and_pnl_under_caller_traps() -> None:
     assert sum(amounts.values()) == 0
 
 
+@pytest.mark.parametrize(
+    ("role", "fee", "rebate"),
+    [(LiquidityRole.MAKER, "0.012", "0.001"), (LiquidityRole.TAKER, "0.034", "0")],
+)
+def test_v2_fill_posts_observed_maker_and_taker_fees_separately(
+    role: LiquidityRole, fee: str, rebate: str
+) -> None:
+    fill = _fill(
+        price="0.4", quantity="2", fee=_money(fee), rebate=_money(rebate), liquidity_role=role
+    )
+    projection = apply_fill_to_position_v2(None, fill, currency="USD")
+    journal = build_fill_journal_entry(
+        fill=fill, projection=projection, source_event_id=SOURCE_EVENT_ID, created_at=CREATED_AT
+    )
+    expected = [
+        (ACCOUNT_CASH, Decimal("-0.8")),
+        (ACCOUNT_POSITION_COST, Decimal("0.8")),
+        (ACCOUNT_CASH, Decimal(fee).copy_negate()),
+        (ACCOUNT_FEES_PAID, Decimal(fee)),
+    ]
+    if Decimal(rebate):
+        expected.extend(
+            (
+                (ACCOUNT_CASH, Decimal(rebate)),
+                (ACCOUNT_REBATES_RECEIVED, Decimal(rebate).copy_negate()),
+            )
+        )
+    assert _line_amounts(journal) == expected
+    assert _journal_total(journal) == 0
+    assert projection.position.realized_pnl == _money("0")
+
+
 def test_build_fill_journal_entry_balances_first_buy_with_fee_and_rebate() -> None:
     fill = _fill(
         price="0.40",
@@ -329,6 +361,7 @@ def _fill(
     side: Side = Side.BUY,
     price: str = "0.40",
     quantity: str = "10",
+    liquidity_role: LiquidityRole = LiquidityRole.UNKNOWN,
     fee: Money | None = None,
     rebate: Money | None = None,
     exchange_occurred_at: datetime = OCCURRED_AT,
@@ -348,7 +381,7 @@ def _fill(
         side=side,
         price=price,
         quantity=quantity,
-        liquidity_role=LiquidityRole.UNKNOWN,
+        liquidity_role=liquidity_role,
         fee=fee,
         rebate=rebate,
         exchange_occurred_at=exchange_occurred_at,
