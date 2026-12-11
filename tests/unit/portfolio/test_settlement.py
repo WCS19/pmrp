@@ -40,6 +40,7 @@ from pmrp.portfolio import (
 from pmrp.portfolio.settlement_corrections import (
     SettlementPosting,
     calculate_settlement_payout_correction,
+    project_settlement_payout_correction,
 )
 from pmrp.schemas.identifiers import EventId
 from pmrp.schemas.numeric import Money
@@ -218,6 +219,34 @@ def test_payout_correction_uses_recorded_proceeds_instead_of_repricing_original(
     assert result.original_position_schema_version == 2
     assert result.original_journal_entry_id == journal.journal_entry_id
     assert result.previous_journal_entry_id == journal.journal_entry_id
+    corrected_position = project_settlement_payout_correction(
+        position=event.current_position,
+        original=SettlementPosting(settled, journal),
+        original_position_event=event,
+        prior_corrections=(),
+        corrected_settlement=corrected,
+        source_event_id=EventId("evt_payout_correction"),
+        created_at=CREATED_AT,
+    )
+    assert corrected_position.position.realized_pnl == _money("1")
+    assert corrected_position.position.quantity == 0
+    assert corrected_position.position.carrying_cost == _money("0")
+    assert corrected_position.position.aggregate_version == 3
+    assert _line_amounts(corrected_position.journal_entry) == [
+        (ACCOUNT_CASH, Decimal("2.25")),
+        (ACCOUNT_POSITION_COST, Decimal("0")),
+        (ACCOUNT_SETTLEMENT_PNL, Decimal("-2.25")),
+    ]
+    with pytest.raises(PortfolioProjectionError, match="current position does not match"):
+        project_settlement_payout_correction(
+            position=corrected_position.position,
+            original=SettlementPosting(settled, journal),
+            original_position_event=event,
+            prior_corrections=(),
+            corrected_settlement=corrected,
+            source_event_id=EventId("evt_payout_correction"),
+            created_at=CREATED_AT,
+        )
     incorrect_position = event.current_position.model_copy(update={"realized_pnl": _money("0")})
     incorrect_event = event.model_copy(update={"current_position": incorrect_position})
     with pytest.raises(PortfolioProjectionError, match="does not match posted realized PnL"):
