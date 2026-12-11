@@ -26,22 +26,27 @@ from pmrp.events import (
 from pmrp.portfolio import (
     ACCOUNT_POSITION_COST,
     ACCOUNT_REALIZED_TRADING_PNL,
+    RECONCILIATION_SEVERITY_UNKNOWN,
     FillAccountingWorkflow,
     PortfolioEventFactory,
     PortfolioProjectionError,
     PositionBackfillWorkflow,
+    ReconciliationEventWorkflow,
     SettlementAccountingWorkflow,
     SettlementCorrectionWorkflow,
     SettlementPostingResult,
     apply_fill_to_position,
     apply_fill_to_position_v2,
     build_fill_journal_entry,
+    build_reconciliation_mismatch,
+    build_reconciliation_result,
     derive_settlement_journal_entry_id,
 )
-from pmrp.schemas.enums import LiquidityRole, Side
+from pmrp.risk import ReconciliationHealthRule, RiskContext, RiskReconciliationHealthState
+from pmrp.schemas.enums import LiquidityRole, OrderType, Side, TimeInForce
 from pmrp.schemas.identifiers import AccountId, ContractId, EventId, FillId
 from pmrp.schemas.numeric import Money
-from pmrp.schemas.orders import Fill
+from pmrp.schemas.orders import Fill, OrderIntent
 from pmrp.schemas.portfolio import (
     CashBalance,
     Position,
@@ -514,6 +519,7 @@ def test_migrations_upgrade_downgrade_and_reupgrade_empty_database() -> None:
     )
     asyncio.run(_assert_reconciliation_constraints())
     asyncio.run(_assert_reconciliation_repository_inserts_parent_before_mismatches())
+    asyncio.run(_assert_durable_reconciliation_holds_risk_gate())
     assert asyncio.run(_replay_simulation_state()) == (
         True,
         ("replay_session_id",),
@@ -6341,6 +6347,100 @@ async def _assert_reconciliation_repository_inserts_parent_before_mismatches() -
             repository = ReconciliationResultRepository(session)
             await repository.add(result, initiated_by="operator")
             assert await repository.get(result.reconciliation_id) == result
+    finally:
+        await engine.dispose()
+
+
+async def _assert_durable_reconciliation_holds_risk_gate() -> None:
+    engine = create_database_engine(
+        database_config_from_environment(os.environ, fallback_url=None),
+    )
+    session_factory = create_session_factory(engine)
+    now = datetime(2026, 7, 29, 12, tzinfo=UTC)
+    reconciliation_id = "recon_accounting_acceptance"
+    report = build_reconciliation_result(
+        reconciliation_id=reconciliation_id,
+        exchange="kalshi",
+        account_id=AccountId("acct_accounting_acceptance"),
+        started_at=now - timedelta(seconds=1),
+        completed_at=now,
+        mismatches=(
+            build_reconciliation_mismatch(
+                reconciliation_id=reconciliation_id,
+                category="balance",
+                identity="USD",
+                local_value=Decimal("10"),
+                external_value=None,
+                severity=RECONCILIATION_SEVERITY_UNKNOWN,
+            ),
+        ),
+        balances_checked=1,
+    )
+    factory = PortfolioEventFactory(
+        EventFactory(
+            clock=FrozenClock(now),
+            registry=default_event_type_registry(),
+            identifier_generator=DeterministicEventIdentifierGenerator(event_counter=500),
+        )
+    )
+    event = factory.build_reconciliation_event(report)
+    workflow = ReconciliationEventWorkflow(
+        unit_of_work_factory=lambda: SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory)
+    )
+    try:
+        await workflow.persist(event, initiated_by="operator")
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
+            stored = await unit.reconciliation_results.get(reconciliation_id)
+            assert stored == report
+            assert stored is not None
+            assert stored.status is ReconciliationStatus.UNKNOWN
+            assert not stored.trading_gate_released
+        async with engine.connect() as connection:
+            publication = await connection.execute(
+                text(
+                    "SELECT e.event_type, e.payload = o.payload "
+                    "FROM pmrp_event.canonical_events e "
+                    "JOIN pmrp_event.outbox_messages o ON e.event_id = o.event_id "
+                    "WHERE e.event_id = :event_id"
+                ),
+                {"event_id": str(event.envelope.event_id)},
+            )
+            assert tuple(publication.one()) == ("portfolio.mismatch_detected", True)
+        intent = OrderIntent.model_validate(
+            {
+                "intent_id": "intent_accounting_acceptance",
+                "strategy_id": "strat_accounting_acceptance",
+                "market_id": "mkt_accounting_acceptance",
+                "contract_id": "ctr_accounting_acceptance",
+                "outcome_id": "out_yes",
+                "side": Side.BUY,
+                "quantity": "1",
+                "limit_price": "0.5",
+                "order_type": OrderType.LIMIT,
+                "time_in_force": TimeInForce.GTC,
+                "post_only": False,
+                "reduce_only": False,
+                "urgency": "0.5",
+                "created_at": now,
+                "expires_at": now + timedelta(seconds=5),
+                "signal_ids": (),
+                "correlation_id": "corr_accounting_acceptance",
+                "idempotency_key": "idem-accounting-acceptance",
+            }
+        )
+        evaluated = await ReconciliationHealthRule(max_state_age=timedelta(seconds=5)).evaluate(
+            intent,
+            RiskContext(
+                evaluated_at=now,
+                reconciliation_health=RiskReconciliationHealthState(
+                    status=stored.status,
+                    trading_gate_released=stored.trading_gate_released,
+                    observed_at=stored.completed_at,
+                    unresolved_mismatch_count=len(stored.mismatches),
+                ),
+            ),
+        )
+        assert not evaluated.passed
     finally:
         await engine.dispose()
 
