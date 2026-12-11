@@ -83,6 +83,7 @@ from pmrp.storage.repositories import (
     FillRecord,
     FillRepository,
     JournalEntryRepository,
+    OrderRepository,
     OutboxMessageRepository,
     PnlAttributionRepository,
     PositionRepository,
@@ -3384,29 +3385,46 @@ async def _assert_atomic_order_claim_and_history() -> None:
         for index, state in enumerate(states)
     )
 
+    second_pid: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+
     async def claim(candidate: Order) -> bool:
-        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
-            second_started.set()
-            claimed = await unit.orders.claim(candidate, history)
+        async with session_factory() as session:
+            pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            assert isinstance(pid, int)
+            second_pid.set_result(pid)
+            claimed = await OrderRepository(session).claim(candidate, history)
             if claimed:
-                await unit.commit()
+                await session.commit()
             return claimed
 
-    second_started = asyncio.Event()
     try:
         async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
             assert await unit.orders.claim(order, history)
         async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
             assert await unit.orders.get(order.order_id) is None
             assert await unit.orders.list_history(order.order_id) == ()
-        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
-            assert await unit.orders.claim(order, history)
-            contender = asyncio.create_task(claim(rival))
-            await asyncio.wait_for(second_started.wait(), timeout=5)
-            finished, _ = await asyncio.wait({contender}, timeout=0.05)
-            assert not finished
-            await unit.commit()
-        assert not await asyncio.wait_for(contender, timeout=5)
+        async with asyncio.TaskGroup() as tasks, session_factory() as winner:
+            winner_pid = await winner.scalar(text("SELECT pg_backend_pid()"))
+            assert isinstance(winner_pid, int)
+            assert await OrderRepository(winner).claim(order, history)
+            contender = tasks.create_task(claim(rival))
+            rival_pid = await asyncio.wait_for(second_pid, timeout=5)
+            async with engine.connect() as observer, asyncio.timeout(5):
+                for _ in range(500):
+                    blocked = await observer.scalar(
+                        text(
+                            "SELECT CAST(:winner AS integer) = "
+                            "ANY(pg_blocking_pids(CAST(:rival AS integer)))"
+                        ),
+                        {"winner": winner_pid, "rival": rival_pid},
+                    )
+                    if blocked:
+                        break
+                    await asyncio.sleep(0.01)
+                else:
+                    pytest.fail("PostgreSQL did not report a blocked rival order claim")
+            await winner.commit()
+        assert not contender.result()
         async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
             assert await unit.orders.get(order.order_id) == order
             assert await unit.orders.list_history(order.order_id) == history
