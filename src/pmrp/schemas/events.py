@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Self
+from typing import ClassVar, Self
 
 from pydantic import Field, field_serializer, field_validator, model_validator
 
 from pmrp.schemas.base import CanonicalModel
-from pmrp.schemas.enums import DataQualityFlag, HealthStatus, RiskDecisionStatus
+from pmrp.schemas.enums import DataQualityFlag, HealthStatus, OrderStatus, RiskDecisionStatus, Side
 from pmrp.schemas.identifiers import (
     AccountId,
     CausationRef,
@@ -23,7 +23,7 @@ from pmrp.schemas.identifiers import (
 )
 from pmrp.schemas.immutability import freeze_canonical_mapping, thaw_canonical_mapping
 from pmrp.schemas.market_data import OrderBookDelta, OrderBookSnapshot, Trade
-from pmrp.schemas.orders import ApprovedOrder, OrderIntent
+from pmrp.schemas.orders import ApprovedOrder, Fill, Order, OrderIntent, OrderStateTransition
 from pmrp.schemas.portfolio import (
     CashBalance,
     PnlAttribution,
@@ -47,6 +47,8 @@ RISK_REJECTED_EVENT_TYPE = "risk.rejected"
 RISK_LIMIT_BREACHED_EVENT_TYPE = "risk.limit_breached"
 RISK_KILL_SWITCH_ACTIVATED_EVENT_TYPE = "risk.kill_switch_activated"
 RISK_KILL_SWITCH_RELEASED_EVENT_TYPE = "risk.kill_switch_released"
+ORDER_PARTIALLY_FILLED_EVENT_TYPE = "order.partially_filled"
+ORDER_FILLED_EVENT_TYPE = "order.filled"
 PORTFOLIO_POSITION_CHANGED_EVENT_TYPE = "portfolio.position_changed"
 PORTFOLIO_CASH_BALANCE_CHANGED_EVENT_TYPE = "portfolio.cash_balance_changed"
 PORTFOLIO_PNL_UPDATED_EVENT_TYPE = "portfolio.pnl_updated"
@@ -368,6 +370,98 @@ class KillSwitchReleasedEvent(CanonicalModel):
             msg = "kill-switch released event requires an inactive kill-switch state"
             raise ValueError(msg)
         return self
+
+
+class _OrderFillEvent(CanonicalModel):
+    event_type: ClassVar[str]
+    order_status: ClassVar[OrderStatus]
+
+    envelope: EventEnvelope
+    fill: Fill
+    order: Order
+    transition: OrderStateTransition
+
+    @model_validator(mode="after")
+    def validate_fill_lineage(self) -> Self:
+        envelope, fill, order, transition = self.envelope, self.fill, self.order, self.transition
+        _validate_event_type(envelope, self.event_type)
+        if envelope.schema_version != 1:
+            raise ValueError("order fill event requires schema version 1")
+        _validate_exchange_lineage(envelope.exchange, order.exchange, field_name="order.exchange")
+        _validate_account_lineage(
+            envelope.account_id, order.account_id, field_name="order.account_id"
+        )
+        _validate_market_lineage(envelope.market_id, order.market_id, field_name="order.market_id")
+        _validate_order_lineage(envelope.order_id, order.order_id, field_name="order.order_id")
+        if envelope.strategy_id != order.strategy_id:
+            raise ValueError("event envelope strategy_id must match order.strategy_id")
+        if (
+            fill.order_id != order.order_id
+            or fill.client_order_id != order.client_order_id
+            or fill.exchange != order.exchange
+            or fill.account_id != order.account_id
+            or fill.market_id != order.market_id
+            or fill.contract_id != order.contract_id
+            or fill.outcome_id != order.outcome_id
+            or fill.side is not order.side
+            or (
+                fill.exchange_order_id is not None
+                and fill.exchange_order_id != order.exchange_order_id
+            )
+        ):
+            raise ValueError("fill identity must match the order")
+        if order.limit_price is not None and (
+            (order.side is Side.BUY and fill.price > order.limit_price)
+            or (order.side is Side.SELL and fill.price < order.limit_price)
+        ):
+            raise ValueError("fill price must respect the order limit")
+        if (
+            order.status is not self.order_status
+            or transition.current_status is not order.status
+            or transition.previous_status
+            not in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED, OrderStatus.CANCELLING)
+            or transition.order_id != order.order_id
+            or transition.source_event_id != envelope.event_id
+            or transition.aggregate_version_after != order.aggregate_version
+            or transition.aggregate_version_after != transition.aggregate_version_before + 1
+        ):
+            raise ValueError("order fill transition must advance the matching aggregate")
+        if (
+            transition.occurred_at != envelope.occurred_at
+            or fill.exchange_occurred_at != envelope.occurred_at
+            or order.last_updated_at != envelope.occurred_at
+            or envelope.occurred_at < order.created_at
+        ):
+            raise ValueError("order fill timestamps do not match")
+        if (
+            not 0 < fill.quantity <= order.filled_quantity <= order.quantity
+            or (
+                order.status is OrderStatus.FILLED
+                and (order.filled_quantity != order.quantity or order.remaining_quantity != 0)
+            )
+            or (
+                order.status is OrderStatus.PARTIALLY_FILLED
+                and (
+                    not 0 < order.filled_quantity < order.quantity or order.remaining_quantity <= 0
+                )
+            )
+        ):
+            raise ValueError("order fill quantities do not match the order status")
+        return self
+
+
+class OrderPartiallyFilledEvent(_OrderFillEvent):
+    """A canonical fill that leaves outstanding order quantity."""
+
+    event_type = ORDER_PARTIALLY_FILLED_EVENT_TYPE
+    order_status = OrderStatus.PARTIALLY_FILLED
+
+
+class OrderFilledEvent(_OrderFillEvent):
+    """A canonical fill that completes an order."""
+
+    event_type = ORDER_FILLED_EVENT_TYPE
+    order_status = OrderStatus.FILLED
 
 
 class PositionChangedEvent(CanonicalModel):

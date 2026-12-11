@@ -74,6 +74,8 @@ def _registered_schemas() -> tuple[RegisteredSchema, ...]:
         KillSwitchReleasedEvent,
         OrderBookDeltaEvent,
         OrderBookSnapshotEvent,
+        OrderFilledEvent,
+        OrderPartiallyFilledEvent,
         PnlUpdatedEvent,
         PortfolioMismatchDetectedEvent,
         PortfolioReconciledEvent,
@@ -259,6 +261,10 @@ def _registered_schemas() -> tuple[RegisteredSchema, ...]:
             PositionChangedEvent,
         ),
         RegisteredSchema("position_changed_event", 2, SchemaCategory.EVENT, PositionChangedEventV2),
+        RegisteredSchema(
+            "order_partially_filled_event", 1, SchemaCategory.EVENT, OrderPartiallyFilledEvent
+        ),
+        RegisteredSchema("order_filled_event", 1, SchemaCategory.EVENT, OrderFilledEvent),
         RegisteredSchema(
             "cash_balance_changed_event",
             1,
