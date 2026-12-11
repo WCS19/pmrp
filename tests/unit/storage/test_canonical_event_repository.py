@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from traceback import format_exception
 
 import pytest
 from sqlalchemy.dialects import postgresql
@@ -120,6 +121,7 @@ async def test_repository_loads_versioned_position_event(version: int) -> None:
         statement.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})
     )
     assert "canonical_events.occurred_at = pmrp_event.event_ids.occurred_at" in sql
+    assert "canonical_events.event_id = pmrp_event.event_ids.event_id" in sql
     assert "event_ids.event_id = 'evt_position_repo'" in sql
     assert "canonical_events.event_type = 'portfolio.position_changed'" in sql
 
@@ -132,7 +134,7 @@ async def test_repository_loads_versioned_position_event(version: int) -> None:
         ("causation_id", "evt_other", "does not match"),
         ("schema_version", 1, "invalid stored"),
         ("schema_version", 9, "unsupported stored"),
-        ("payload", {"invalid": True}, "invalid stored"),
+        ("payload", {"invalid": True}, "does not match"),
     ],
 )
 async def test_repository_rejects_inconsistent_position_event(
@@ -151,6 +153,26 @@ async def test_repository_rejects_inconsistent_position_event(
 async def test_repository_does_not_invent_missing_position_event() -> None:
     repository = CanonicalEventRepository(_FakeSession())  # type: ignore[arg-type]
     assert await repository.get_position_change("evt_position_missing") is None
+
+
+@pytest.mark.asyncio
+async def test_repository_verifies_stored_json_before_normalization() -> None:
+    event = _position_changed_event(2)
+    _, row = canonical_event_to_rows(event)
+    row.payload["envelope"]["occurred_at"] = "2026-09-22T12:00:00+00:00"
+    repository = CanonicalEventRepository(_FakeSession(row=row))  # type: ignore[arg-type]
+    with pytest.raises(InvariantViolationError, match="does not match its payload hash"):
+        await repository.get_position_change(event.envelope.event_id)
+
+
+@pytest.mark.asyncio
+async def test_position_lookup_omits_driver_details_from_traceback() -> None:
+    detail = "private-driver-detail"
+    session = _FakeSession(execute_error=SQLAlchemyTimeoutError(detail))
+    repository = CanonicalEventRepository(session)  # type: ignore[arg-type]
+    with pytest.raises(PersistenceTimeoutError, match="timed out") as failure:
+        await repository.get_position_change("evt_position_missing")
+    assert detail not in "".join(format_exception(failure.value))
 
 
 def _position_changed_event(version: int) -> PositionChangedEvent | PositionChangedEventV2:
@@ -261,13 +283,18 @@ def _input_snapshot() -> RiskInputSnapshot:
 
 class _FakeSession:
     def __init__(
-        self, *, flush_error: Exception | None = None, row: CanonicalEventRow | None = None
+        self,
+        *,
+        flush_error: Exception | None = None,
+        execute_error: Exception | None = None,
+        row: CanonicalEventRow | None = None,
     ) -> None:
         self.added: list[EventIdRow | CanonicalEventRow] = []
         self.statements: list[ClauseElement] = []
         self.flushed = 0
         self.committed = 0
         self._flush_error = flush_error
+        self._execute_error = execute_error
         self._row = row
 
     def add(self, row: EventIdRow | CanonicalEventRow) -> None:
@@ -279,6 +306,8 @@ class _FakeSession:
         self.flushed += 1
 
     async def execute(self, statement: ClauseElement) -> _FakeSession:
+        if self._execute_error is not None:
+            raise self._execute_error
         self.statements.append(statement)
         return self
 

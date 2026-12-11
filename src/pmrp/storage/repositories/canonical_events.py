@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterable
 
 from sqlalchemy import select
@@ -16,7 +15,7 @@ from pmrp.schemas.events import (
     PositionChangedEventV2,
 )
 from pmrp.schemas.identifiers import EventId
-from pmrp.schemas.serialization import canonical_sha256, to_canonical_data
+from pmrp.schemas.serialization import canonical_json, canonical_sha256, to_canonical_data
 from pmrp.storage.errors import InvariantViolationError, classify_storage_error
 from pmrp.storage.models import CanonicalEventRow, EventIdRow
 from pmrp.storage.repositories.event_contracts import (
@@ -71,7 +70,7 @@ class CanonicalEventRepository:
         try:
             result = await self._session.execute(statement)
         except SQLAlchemyError as exc:
-            raise classify_storage_error(exc) from exc
+            raise classify_storage_error(exc) from None
         row = result.scalar_one_or_none()
         if row is None:
             return None
@@ -90,7 +89,9 @@ def _position_change_from_row(
         case _:
             raise InvariantViolationError("unsupported stored position event schema version")
     try:
-        event = model.model_validate_json(json.dumps(row.payload))
+        if canonical_sha256(row.payload) != row.payload_hash:
+            raise InvariantViolationError("stored position event does not match its payload hash")
+        event = model.model_validate_json(canonical_json(row.payload))
     except (TypeError, ValueError):
         raise InvariantViolationError("invalid stored position event payload") from None
     envelope = event.envelope
