@@ -48,6 +48,10 @@ from pmrp.portfolio.pnl import (
     build_journal_pnl_attribution,
     derive_journal_pnl_attribution_id,
 )
+from pmrp.portfolio.position_backfill_workflow import (
+    PositionBackfillResult,
+    PositionBackfillWorkflow,
+)
 from pmrp.portfolio.positions import (
     LEDGER_WEIGHTED_AVERAGE_COST_METHOD,
     UNREALIZED_PNL_POLICY,
@@ -158,6 +162,8 @@ __all__ = [
     "PortfolioEventWorkflow",
     "PortfolioProjectionError",
     "PortfolioReconciliationEvent",
+    "PositionBackfillResult",
+    "PositionBackfillWorkflow",
     "PositionProjectionResult",
     "RebateApplicationResult",
     "ReconciliationEventWorkflow",

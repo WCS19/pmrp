@@ -224,6 +224,30 @@ async def test_repository_save_v2_matches_only_rows_with_verified_basis() -> Non
 
 
 @pytest.mark.asyncio
+async def test_repository_promotes_basis_only_on_matching_unverified_version() -> None:
+    session = _FakeSession(results=(_FakeUpdateResult(rowcount=1), _FakeUpdateResult(rowcount=0)))
+    repository = PositionRepository(session)  # type: ignore[arg-type]
+    position = PositionV2.model_validate(
+        {
+            **_position(aggregate_version=4).model_dump(),
+            "carrying_cost": Money(amount="5.25", currency="USD"),
+        }
+    )
+    await repository.promote_verified_basis(position, expected_version=3)
+    sql = _compile(session.statements[0])
+    update_fields, predicate = sql.split(" WHERE ")
+    assert "carrying_cost_amount=5.25" in update_fields
+    assert "average_entry_price=0.42" in update_fields
+    assert "aggregate_version=4" in update_fields
+    assert "quantity" not in update_fields
+    assert "realized_pnl" not in update_fields
+    assert "positions.carrying_cost_amount IS NULL" in predicate
+    assert "positions.aggregate_version = 3" in predicate
+    with pytest.raises(ConcurrencyConflictError, match="legacy position version conflict"):
+        await repository.promote_verified_basis(position, expected_version=3)
+
+
+@pytest.mark.asyncio
 async def test_repository_save_rejects_non_incrementing_aggregate_version() -> None:
     session = _FakeSession()
     repository = PositionRepository(session)  # type: ignore[arg-type]

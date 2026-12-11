@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, localcontext
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -18,6 +19,7 @@ from pmrp.portfolio import (
     build_fill_journal_entry,
 )
 from pmrp.portfolio.position_backfill import LegacyFillPosting, verify_legacy_position_basis
+from pmrp.portfolio.position_backfill_workflow import PositionBackfillWorkflow
 from pmrp.schemas.enums import LiquidityRole, Side
 from pmrp.schemas.identifiers import EventId
 from pmrp.schemas.numeric import Money
@@ -150,6 +152,64 @@ def test_backfill_rejects_offsetting_errors_in_separate_cash_lines() -> None:
         verify_legacy_position_basis(
             position, (LegacyFillPosting(opened.event, changed, opened.original_fill),)
         )
+
+
+@pytest.mark.asyncio
+async def test_durable_backfill_refuses_missing_original_evidence_and_audits_success() -> None:
+    position, postings = _history((Side.BUY, "1", "1"), (Side.BUY, "2", "0"))
+    event_factory = PortfolioEventFactory(
+        EventFactory(
+            clock=FrozenClock(NOW + timedelta(minutes=2)),
+            registry=default_event_type_registry(),
+            identifier_generator=DeterministicEventIdentifierGenerator(event_counter=100),
+        )
+    )
+    unit = MagicMock()
+    unit.__aenter__.return_value = unit
+    unit.positions.get_for_update = AsyncMock(return_value=position)
+    unit.positions.promote_verified_basis = AsyncMock()
+    unit.canonical_events.get_position_change = AsyncMock(
+        side_effect={item.event.envelope.event_id: item.event for item in postings}.get
+    )
+    unit.canonical_events.add_events = AsyncMock()
+    unit.outbox_messages.add_events = AsyncMock()
+    unit.journal_entries.get = AsyncMock(
+        side_effect={item.journal.journal_entry_id: item.journal for item in postings}.get
+    )
+    unit.commit = AsyncMock()
+    fills = MagicMock()
+    fills.get_original_fill.return_value = None
+    workflow = PositionBackfillWorkflow(lambda: unit, event_factory, fills)
+    source = EventId("evt_legacy_verification_command")
+    event_ids = tuple(item.event.envelope.event_id for item in postings)
+
+    with pytest.raises(
+        PortfolioProjectionError, match="original unrounded fill evidence is unavailable"
+    ):
+        await workflow.apply(
+            position_id=position.position_id, legacy_event_ids=event_ids, source_event_id=source
+        )
+    unit.positions.promote_verified_basis.assert_not_awaited()
+    unit.commit.assert_not_awaited()
+    evidence = {
+        (item.original_fill.fill_id, item.journal.source_event_id): item.original_fill
+        for item in postings
+    }
+    fills.get_original_fill.side_effect = lambda fill_id, *, source_event_id: evidence.get(
+        (fill_id, source_event_id)
+    )
+    result = await workflow.apply(
+        position_id=position.position_id, legacy_event_ids=event_ids, source_event_id=source
+    )
+    unit.positions.promote_verified_basis.assert_awaited_once_with(
+        result.backfill.position, expected_version=position.aggregate_version
+    )
+    (event,) = unit.canonical_events.add_events.await_args.args[0]
+    assert event.envelope.event_id == result.publication_event_id
+    assert event.envelope.causation_id == source
+    assert event.envelope.attributes["basis_evidence_sha256"] == result.backfill.evidence_sha256
+    unit.outbox_messages.add_events.assert_awaited_once_with((event,))
+    unit.commit.assert_awaited_once()
 
 
 def _history(

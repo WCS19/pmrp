@@ -137,6 +137,34 @@ class PositionRepository:
                 context={"position_id": str(position.position_id)},
             )
 
+    async def promote_verified_basis(self, position: PositionV2, *, expected_version: int) -> None:
+        """Set only basis, reporting average, and version on an unverified row."""
+
+        _validate_expected_version(expected_version)
+        if position.aggregate_version != expected_version + 1:
+            raise InvariantViolationError("basis promotion must increment the aggregate version")
+        values = _position_row_values(position)
+        statement = (
+            update(PositionRow)
+            .where(
+                PositionRow.position_id == str(position.position_id),
+                PositionRow.aggregate_version == expected_version,
+                PositionRow.carrying_cost_amount.is_(None),
+                PositionRow.currency == position.carrying_cost.currency,
+            )
+            .values(
+                carrying_cost_amount=values["carrying_cost_amount"],
+                average_entry_price=values["average_entry_price"],
+                aggregate_version=position.aggregate_version,
+            )
+        )
+        if await self._execute_update(statement) != 1:
+            raise ConcurrencyConflictError(
+                "legacy position version conflict",
+                retryable=True,
+                context={"position_id": str(position.position_id)},
+            )
+
     async def _one_or_none(self, statement: Select[tuple[PositionRow]]) -> StoredPosition | None:
         try:
             result = await self._session.execute(statement)
