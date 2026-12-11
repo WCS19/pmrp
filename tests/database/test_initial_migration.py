@@ -43,7 +43,9 @@ from pmrp.schemas.identifiers import AccountId, ContractId, EventId, FillId
 from pmrp.schemas.numeric import Money
 from pmrp.schemas.orders import Fill
 from pmrp.schemas.portfolio import (
+    EXACT_JOURNAL_PNL_ATTRIBUTION_VERSION,
     CashBalance,
+    PnlAttribution,
     Position,
     PositionV2,
     ReconciliationMismatch,
@@ -72,6 +74,7 @@ from pmrp.storage.repositories import (
     FillRepository,
     JournalEntryRepository,
     OutboxMessageRepository,
+    PnlAttributionRepository,
     PositionRepository,
     ReconciliationResultRepository,
 )
@@ -418,6 +421,7 @@ def test_migrations_upgrade_downgrade_and_reupgrade_empty_database() -> None:
         "1.000000000000000000",
     )
     asyncio.run(_assert_pnl_settlements_constraints())
+    asyncio.run(_assert_exact_pnl_attribution_round_trip())
     assert asyncio.run(_risk_storage_state()) == (
         True,
         ("risk_limit_id",),
@@ -5185,6 +5189,42 @@ async def _pnl_settlements_state() -> tuple[
                 bool(inserted_settlement[1]),
                 _numeric_18_text(inserted_settlement[2]),
             )
+    finally:
+        await engine.dispose()
+
+
+async def _assert_exact_pnl_attribution_round_trip() -> None:
+    engine = create_database_engine(
+        database_config_from_environment(os.environ, fallback_url=None),
+    )
+    session_factory = create_session_factory(engine)
+    start = datetime(2026, 7, 29, 12, tzinfo=UTC)
+    attribution = PnlAttribution(
+        attribution_id="pnl_exact_ledger_scale",
+        starts_at=start,
+        ends_at=start + timedelta(hours=1),
+        realized_trading_pnl=Money(
+            amount="10000000000000000000.000000000000000001", currency="USD"
+        ),
+        unrealized_pnl_change=Money(amount="-10000000000000000000", currency="USD"),
+        fees=Money(amount="0", currency="USD"),
+        rebates=Money(amount="0", currency="USD"),
+        total_pnl=Money(amount="1e-18", currency="USD"),
+        calculation_version=EXACT_JOURNAL_PNL_ATTRIBUTION_VERSION,
+    )
+    try:
+        async with session_factory() as session:
+            await PnlAttributionRepository(session).add(attribution)
+            await session.commit()
+        async with session_factory() as session:
+            repository = PnlAttributionRepository(session)
+            assert await repository.get(attribution.attribution_id) == attribution
+            legacy = attribution.model_copy(
+                update={"calculation_version": "journal_pnl_attribution_v1"}
+            )
+            with pytest.raises(ConcurrencyConflictError, match="PnL attribution update conflict"):
+                await repository.save(legacy)
+            assert await repository.get(attribution.attribution_id) == attribution
     finally:
         await engine.dispose()
 

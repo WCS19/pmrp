@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Context, Decimal, Inexact, localcontext
 
 import pytest
 
@@ -11,6 +11,7 @@ from pmrp.portfolio import (
     ACCOUNT_FEES_PAID,
     ACCOUNT_REALIZED_TRADING_PNL,
     ACCOUNT_REBATES_RECEIVED,
+    EXACT_JOURNAL_PNL_ATTRIBUTION_VERSION,
     JOURNAL_PNL_ATTRIBUTION_VERSION,
     PortfolioProjectionError,
     build_journal_pnl_attribution,
@@ -18,7 +19,7 @@ from pmrp.portfolio import (
 )
 from pmrp.schemas.identifiers import EventId, MarketId, StrategyId
 from pmrp.schemas.numeric import Money
-from pmrp.schemas.portfolio import AccountingJournalEntry, JournalLine
+from pmrp.schemas.portfolio import AccountingJournalEntry, JournalLine, PnlAttribution
 
 pytestmark = pytest.mark.unit
 
@@ -26,6 +27,47 @@ STARTS_AT = datetime(2026, 9, 25, 14, 0, tzinfo=UTC)
 ENDS_AT = datetime(2026, 9, 25, 15, 0, tzinfo=UTC)
 OCCURRED_AT = datetime(2026, 9, 25, 14, 5, tzinfo=UTC)
 CREATED_AT = datetime(2026, 9, 25, 14, 5, 1, tzinfo=UTC)
+
+
+def test_exact_pnl_retains_ledger_digits_and_versions_new_replay_output() -> None:
+    realized = Decimal("10000000000000000000.000000000000000001")
+    with localcontext(Context(prec=80)):
+        journal = _journal(lines=_pnl_lines(realized=realized, fees=Decimal(0), rebates=Decimal(0)))
+    legacy = build_journal_pnl_attribution(
+        journal_entries=(journal,), currency="USD", starts_at=STARTS_AT, ends_at=ENDS_AT
+    )
+    with localcontext() as context:
+        context.prec = 4
+        context.traps[Inexact] = True
+        exact = build_journal_pnl_attribution(
+            journal_entries=(journal,),
+            currency="USD",
+            starts_at=STARTS_AT,
+            ends_at=ENDS_AT,
+            unrealized_pnl_change=_money("-10000000000000000000"),
+            calculation_version=EXACT_JOURNAL_PNL_ATTRIBUTION_VERSION,
+        )
+        assert PnlAttribution.model_validate_json(exact.model_dump_json()) == exact
+    assert exact.realized_trading_pnl.amount == realized
+    assert exact.total_pnl == _money("1e-18")
+    assert exact.attribution_id != legacy.attribution_id
+    assert exact.calculation_version == EXACT_JOURNAL_PNL_ATTRIBUTION_VERSION
+    assert legacy.calculation_version == JOURNAL_PNL_ATTRIBUTION_VERSION
+    assert legacy.realized_trading_pnl == _money("10000000000000000000")
+
+
+def test_exact_pnl_rejects_journal_lines_that_cannot_be_posted() -> None:
+    journal = _journal(
+        lines=_pnl_lines(realized=Decimal("1e-19"), fees=Decimal(0), rebates=Decimal(0))
+    )
+    with pytest.raises(PortfolioProjectionError, match="PnL journal line exceeds ledger scale"):
+        build_journal_pnl_attribution(
+            journal_entries=(journal,),
+            currency="USD",
+            starts_at=STARTS_AT,
+            ends_at=ENDS_AT,
+            calculation_version=EXACT_JOURNAL_PNL_ATTRIBUTION_VERSION,
+        )
 
 
 def test_build_journal_pnl_attribution_converts_journal_signs_to_economic_pnl() -> None:

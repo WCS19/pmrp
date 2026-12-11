@@ -115,11 +115,14 @@ class PnlAttributionRepository:
         return await self._many(statement)
 
     async def save(self, attribution: PnlAttribution) -> None:
-        """Update one PnL attribution row and flush without committing."""
+        """Update an attribution within its original calculation version."""
 
         statement = (
             update(PnlAttributionRow)
-            .where(PnlAttributionRow.attribution_id == attribution.attribution_id)
+            .where(
+                PnlAttributionRow.attribution_id == attribution.attribution_id,
+                PnlAttributionRow.calculation_version == attribution.calculation_version,
+            )
             .values(**_pnl_attribution_row_values(attribution))
         )
         row_count = await self._execute_update(statement)

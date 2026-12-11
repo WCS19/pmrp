@@ -121,6 +121,7 @@ from pmrp.portfolio.workflow import (
     PortfolioEventWorkflow,
     ReconciliationEventWorkflow,
 )
+from pmrp.schemas.portfolio import EXACT_JOURNAL_PNL_ATTRIBUTION_VERSION
 
 __all__ = [
     "ACCOUNT_BALANCE_CORRECTION",
@@ -132,6 +133,7 @@ __all__ = [
     "ACCOUNT_REBATES_RECEIVED",
     "ACCOUNT_SETTLEMENT_PNL",
     "BALANCE_CORRECTION_REFERENCE_TYPE",
+    "EXACT_JOURNAL_PNL_ATTRIBUTION_VERSION",
     "FEE_REFERENCE_TYPE",
     "FILL_REFERENCE_TYPE",
     "JOURNAL_PNL_ATTRIBUTION_VERSION",
