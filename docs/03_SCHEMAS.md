@@ -1828,6 +1828,12 @@ class PnlAttribution(CanonicalModel):
     calculation_version: str
 ```
 
+New ledger-based reports can use `journal_pnl_attribution_v2`: validate
+journal lines and supplied components at ledger scale, sum under an explicit
+exact Decimal context, and reject nonrepresentable components or totals.
+The calculation version participates in the derived attribution ID.
+Historical `journal_pnl_attribution_v1` records keep their original
+calculation semantics and identifiers.
 
 # 52. Settlement Schema
 

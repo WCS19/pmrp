@@ -4,7 +4,17 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable
-from decimal import MAX_EMAX, MIN_EMIN, ROUND_HALF_EVEN, Context, Decimal, DecimalException, Inexact
+from decimal import (
+    MAX_EMAX,
+    MIN_EMIN,
+    ROUND_HALF_EVEN,
+    Context,
+    Decimal,
+    DecimalException,
+    Inexact,
+    InvalidOperation,
+    localcontext,
+)
 from enum import StrEnum
 from typing import Self
 
@@ -27,6 +37,7 @@ from pmrp.schemas.time import UTCDateTime
 
 _PORTFOLIO_ID_MAX_LENGTH = 128
 _PORTFOLIO_TEXT_MAX_LENGTH = 1024
+EXACT_JOURNAL_PNL_ATTRIBUTION_VERSION = "journal_pnl_attribution_v2"
 
 
 class _PositionFields(CanonicalModel):
@@ -309,7 +320,46 @@ class PnlAttribution(CanonicalModel):
             msg = "rebates amount must be nonnegative"
             raise ValueError(msg)
 
-        expected_total = (
+        if self.calculation_version == EXACT_JOURNAL_PNL_ATTRIBUTION_VERSION:
+            ledger = Context(
+                prec=38,
+                rounding=ROUND_HALF_EVEN,
+                Emin=-18,
+                Emax=19,
+                capitals=1,
+                clamp=0,
+                flags=[],
+                traps=[Inexact, InvalidOperation],
+            )
+            try:
+                for money in money_components:
+                    if money is not None:
+                        money.amount.quantize(Decimal("1e-18"), context=ledger)
+            except DecimalException as exc:
+                raise ValueError(
+                    "exact PnL components must fit the ledger without rounding"
+                ) from exc
+            exact_sum = Context(
+                prec=80,
+                rounding=ROUND_HALF_EVEN,
+                Emin=-80,
+                Emax=80,
+                capitals=1,
+                clamp=0,
+                flags=[],
+                traps=[Inexact, InvalidOperation],
+            )
+            with localcontext(exact_sum):
+                expected_total = self._component_total()
+        else:
+            expected_total = self._component_total()
+        if self.total_pnl.amount != expected_total:
+            msg = "total_pnl must equal PnL component sum"
+            raise ValueError(msg)
+        return self
+
+    def _component_total(self) -> Decimal:
+        return (
             self.realized_trading_pnl.amount
             + self.unrealized_pnl_change.amount
             - self.fees.amount
@@ -317,10 +367,6 @@ class PnlAttribution(CanonicalModel):
             + _optional_money_amount(self.slippage)
             + _optional_money_amount(self.settlement_pnl)
         )
-        if self.total_pnl.amount != expected_total:
-            msg = "total_pnl must equal PnL component sum"
-            raise ValueError(msg)
-        return self
 
 
 class SettlementStatus(StrEnum):

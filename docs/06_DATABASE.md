@@ -1500,6 +1500,8 @@ CREATE INDEX ix_pnl_attributions__strategy_period ON pmrp_portfolio.pnl_attribut
 - period reports
 ## Operational Rules
 - Inserts and updates must use typed repositories.
+- Updates must preserve the attribution's calculation version. Use a distinct
+  attribution ID when recalculating with another version.
 - Financial NUMERIC values must deserialize to Decimal.
 - Time values must remain timezone-aware.
 - Any mutation that changes business state must preserve audit lineage.

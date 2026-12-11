@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, Inexact, localcontext
 
 import pytest
 from sqlalchemy.dialects import postgresql
@@ -12,7 +12,7 @@ from sqlalchemy.sql import ClauseElement
 
 from pmrp.schemas.identifiers import MarketId, StrategyId
 from pmrp.schemas.numeric import Money
-from pmrp.schemas.portfolio import PnlAttribution
+from pmrp.schemas.portfolio import EXACT_JOURNAL_PNL_ATTRIBUTION_VERSION, PnlAttribution
 from pmrp.storage import ConcurrencyConflictError, PersistenceTimeoutError
 from pmrp.storage.models import PnlAttributionRow
 from pmrp.storage.repositories import (
@@ -25,6 +25,24 @@ pytestmark = pytest.mark.unit
 
 STARTS_AT = datetime(2026, 9, 25, 14, 0, tzinfo=UTC)
 ENDS_AT = datetime(2026, 9, 25, 15, 0, tzinfo=UTC)
+
+
+def test_exact_attribution_round_trips_ledger_width_without_caller_context() -> None:
+    attribution = _attribution(
+        realized_trading_pnl=_money("10000000000000000000.000000000000000001"),
+        unrealized_pnl_change=_money("-10000000000000000000"),
+        fees=_money("0"),
+        rebates=_money("0"),
+        slippage=None,
+        settlement_pnl=None,
+        total_pnl=_money("1e-18"),
+        calculation_version=EXACT_JOURNAL_PNL_ATTRIBUTION_VERSION,
+    )
+    row = pnl_attribution_to_row(attribution)
+    with localcontext() as context:
+        context.prec = 4
+        context.traps[Inexact] = True
+        assert pnl_attribution_from_row(row) == attribution
 
 
 def test_pnl_attribution_to_row_preserves_exact_values() -> None:
@@ -197,6 +215,7 @@ async def test_repository_save_updates_existing_row_and_flushes_without_commit()
     assert "realized_trading_pnl=13.00" in sql
     assert "total_pnl=14.20" in sql
     assert "pnl_attributions.attribution_id = 'pnl_01k0000000000000000000000'" in sql
+    assert f"pnl_attributions.calculation_version = '{_attribution().calculation_version}'" in sql
 
 
 @pytest.mark.asyncio
