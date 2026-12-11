@@ -630,7 +630,7 @@ def derive_settlement_journal_entry_id(
 
 def derive_settlement_correction_journal_entry_id(
     *,
-    original_position: Position,
+    original_position: Position | PositionV2,
     previous_settlement: Settlement,
     corrected_settlement: Settlement,
 ) -> str:
