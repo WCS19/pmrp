@@ -11,7 +11,7 @@ from pmrp.portfolio.carrying_cost import ledger_arithmetic_context, require_ledg
 from pmrp.portfolio.errors import PortfolioProjectionError
 from pmrp.portfolio.positions import PositionProjectionResult
 from pmrp.schemas.enums import Side
-from pmrp.schemas.identifiers import EventId
+from pmrp.schemas.identifiers import EventId, FillId
 from pmrp.schemas.numeric import Money
 from pmrp.schemas.orders import Fill
 from pmrp.schemas.portfolio import AccountingJournalEntry, JournalLine, Position, PositionV2
@@ -152,9 +152,15 @@ def _build_fill_journal_entry(
 def derive_fill_journal_entry_id(fill: Fill) -> str:
     """Derive a stable journal entry identifier from the canonical fill ID."""
 
+    return derive_fill_journal_entry_id_from_fill_id(fill.fill_id)
+
+
+def derive_fill_journal_entry_id_from_fill_id(fill_id: FillId) -> str:
+    """Derive the immutable journal identity without reconstructing the original fill."""
+
     digest = canonical_sha256(
         {
-            "fill_id": fill.fill_id,
+            "fill_id": fill_id,
             "schema": "pmrp.fill_journal_entry.v1",
         }
     ).removeprefix("sha256:")
