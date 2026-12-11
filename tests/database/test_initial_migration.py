@@ -4433,7 +4433,7 @@ async def _assert_atomic_settlement_accounting_workflow() -> None:
             EventFactory(
                 clock=clock,
                 registry=default_event_type_registry(),
-                identifier_generator=DeterministicEventIdentifierGenerator(),
+                identifier_generator=DeterministicEventIdentifierGenerator(event_counter=100),
             )
         ),
         clock=clock,
@@ -4453,8 +4453,18 @@ async def _assert_atomic_settlement_accounting_workflow() -> None:
     try:
         async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
             await unit.positions.add(position)
+            with pytest.raises(InvariantViolationError, match="represented exactly"):
+                await unit.settlements.add(
+                    settlement.model_copy(update={"payout_per_unit": Decimal("5e-19")})
+                )
             await unit.settlements.add(settlement)
             await unit.commit()
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
+            with pytest.raises(InvariantViolationError, match="immutable"):
+                await unit.settlements.save(
+                    settlement.model_copy(update={"payout_per_unit": Decimal("0.5")})
+                )
+            assert await unit.settlements.get(settlement.settlement_id) == settlement
         with pytest.raises(PortfolioProjectionError, match="requires an existing cash balance"):
             await workflow.apply(**key, currency="USD", source_event_id=source)
 

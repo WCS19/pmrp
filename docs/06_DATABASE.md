@@ -1540,6 +1540,9 @@ CREATE INDEX ix_settlements__market_created ON pmrp_portfolio.settlements (marke
 - correction lineage
 ## Operational Rules
 - Inserts and updates must use typed repositories.
+- Settlement payouts must fit `numeric(38,18)` exactly before storage.
+- Settled rows and completed correction rows are immutable. Record a change as
+  a distinct correction linked to its predecessor.
 - Financial NUMERIC values must deserialize to Decimal.
 - Time values must remain timezone-aware.
 - Any mutation that changes business state must preserve audit lineage.
