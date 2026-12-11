@@ -29,9 +29,11 @@ from pmrp.portfolio import (
     FillAccountingWorkflow,
     PortfolioEventFactory,
     PortfolioProjectionError,
+    PositionBackfillWorkflow,
     SettlementAccountingWorkflow,
     SettlementCorrectionWorkflow,
     SettlementPostingResult,
+    apply_fill_to_position,
     apply_fill_to_position_v2,
     build_fill_journal_entry,
     derive_settlement_journal_entry_id,
@@ -392,6 +394,7 @@ def test_migrations_upgrade_downgrade_and_reupgrade_empty_database() -> None:
     asyncio.run(_assert_v2_fill_journal_clears_cost())
     asyncio.run(_assert_v2_wide_fill_journal_round_trips())
     asyncio.run(_assert_atomic_fill_accounting_workflow())
+    asyncio.run(_assert_audited_position_backfill())
     asyncio.run(_assert_atomic_settlement_accounting_workflow())
     assert asyncio.run(_pnl_settlements_state()) == (
         True,
@@ -4402,6 +4405,134 @@ async def _assert_atomic_fill_accounting_workflow() -> None:
             assert updated.quantity == 4
             assert updated.carrying_cost.amount == Decimal("1.80")
             assert updated.aggregate_version == 2
+    finally:
+        await engine.dispose()
+
+
+async def _assert_audited_position_backfill() -> None:
+    engine = create_database_engine(
+        database_config_from_environment(os.environ, fallback_url=None),
+    )
+    session_factory = create_session_factory(engine)
+    first = _repository_fill("legacy_backfill").model_copy(
+        update={
+            "account_id": AccountId("acct_legacy_backfill"),
+            "quantity": Decimal(1),
+            "price": Decimal(1),
+        }
+    )
+    second = _repository_fill("legacy_backfill_second").model_copy(
+        update={"account_id": first.account_id, "price": Decimal(0)}
+    )
+    first_source = EventId("evt_legacy_backfill_first")
+    second_source = EventId("evt_legacy_backfill_second")
+    source = EventId("evt_legacy_backfill_promotion")
+    failure = EventId("evt_legacy_backfill_rollback")
+    clock = FrozenClock(first.received_at + timedelta(minutes=2))
+    factory = PortfolioEventFactory(
+        EventFactory(
+            clock=clock,
+            registry=default_event_type_registry(),
+            identifier_generator=DeterministicEventIdentifierGenerator(event_counter=300),
+        )
+    )
+    available = {(first.fill_id, first_source): first}
+
+    class ReplayEvidence:
+        def get_original_fill(self, fill_id: FillId, *, source_event_id: EventId) -> Fill | None:
+            return available.get((fill_id, source_event_id))
+
+    workflow = PositionBackfillWorkflow(
+        unit_of_work_factory=lambda: SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory),
+        event_factory=factory,
+        original_fills=ReplayEvidence(),
+    )
+    initial = apply_fill_to_position(None, first, currency="USD")
+    increased = apply_fill_to_position(initial.position, second, currency="USD")
+    before = increased.position
+    historical_events = (
+        factory.build_position_changed_event(
+            current_position=initial.position,
+            source_fill_id=first.fill_id,
+            causation_id=first_source,
+        ),
+        factory.build_position_changed_event(
+            current_position=before,
+            previous_position=initial.position,
+            source_fill_id=second.fill_id,
+            causation_id=second_source,
+        ),
+    )
+    journals = tuple(
+        build_fill_journal_entry(
+            fill=fill, projection=projection, source_event_id=lineage, created_at=clock.now()
+        )
+        for fill, projection, lineage in (
+            (first, initial, first_source),
+            (second, increased, second_source),
+        )
+    )
+    legacy_ids = tuple(item.envelope.event_id for item in historical_events)
+    append_outbox = OutboxMessageRepository.add_events
+
+    async def append_then_fail(
+        repository: OutboxMessageRepository, events: Iterable[CanonicalEventContract]
+    ) -> None:
+        await append_outbox(repository, events)
+        raise RuntimeError("backfill audit publication failed")
+
+    try:
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
+            await unit.positions.add(before)
+            await unit.journal_entries.add_many(journals)
+            await unit.canonical_events.add_events(historical_events)
+            await unit.commit()
+        with pytest.raises(PortfolioProjectionError, match="original unrounded fill evidence"):
+            await workflow.apply(
+                position_id=before.position_id, legacy_event_ids=legacy_ids, source_event_id=source
+            )
+        available[(second.fill_id, second_source)] = second
+        with (
+            patch.object(OutboxMessageRepository, "add_events", append_then_fail),
+            pytest.raises(RuntimeError, match="backfill audit publication failed"),
+        ):
+            await workflow.apply(
+                position_id=before.position_id, legacy_event_ids=legacy_ids, source_event_id=failure
+            )
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
+            legacy = await unit.positions.get(before.position_id)
+            assert isinstance(legacy, Position)
+            assert legacy.aggregate_version == 2
+            assert legacy.average_entry_price == Decimal("0.333333333333333333")
+        result = await workflow.apply(
+            position_id=before.position_id, legacy_event_ids=legacy_ids, source_event_id=source
+        )
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
+            verified = await unit.positions.get(before.position_id)
+            assert isinstance(verified, PositionV2)
+            assert verified == result.backfill.position
+            assert verified.carrying_cost == Money(amount="1", currency="USD")
+            assert verified.aggregate_version == 3
+            audit = await unit.canonical_events.get_position_change(result.publication_event_id)
+            assert audit is not None
+            assert audit.envelope.attributes["legacy_position_event_ids"] == legacy_ids
+            assert (
+                audit.envelope.attributes["basis_evidence_sha256"]
+                == result.backfill.evidence_sha256
+            )
+            assert audit.previous_position is None
+        async with engine.connect() as connection:
+            counts = await connection.execute(
+                text(
+                    "SELECT (SELECT count(*) FROM pmrp_event.canonical_events "
+                    "WHERE causation_id = :failure), "
+                    "(SELECT count(*) FROM pmrp_event.outbox_messages "
+                    "WHERE payload->'envelope'->>'causation_id' = :failure), "
+                    "(SELECT count(*) FROM pmrp_event.outbox_messages WHERE event_id = :audit_id)"
+                ),
+                {"failure": str(failure), "audit_id": str(result.publication_event_id)},
+            )
+            assert tuple(counts.one()) == (0, 0, 1)
     finally:
         await engine.dispose()
 
