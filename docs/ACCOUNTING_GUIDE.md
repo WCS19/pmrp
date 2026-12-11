@@ -17,8 +17,10 @@ The requirements are in [Architecture](01_ARCHITECTURE.md),
 - Average entry price is a reporting value derived from verified remaining
   cost and absolute quantity. A flat position has neither an average price
   nor remaining basis. Never substitute an average price for ledger basis.
-- Realized trading PnL is signed close proceeds less allocated basis. Fees
-  and rebates post independently of trade PnL. Fill and settlement projections
+- Realized trading PnL is `(close value - allocated basis) * sign(prior quantity)`,
+  where close value and allocated basis are nonnegative. A short opened at
+  `0.70` and covered at `0.40` realizes `+0.30` per contract before fees.
+  Fees and rebates post independently of trade PnL. Fill and settlement projections
   clear the stored unrealized mark; a separate marked snapshot should supply
   an observed valuation.
 - Every journal must balance by currency. Each economic cash leg must fit

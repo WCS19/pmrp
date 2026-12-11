@@ -42,7 +42,12 @@ from pmrp.portfolio import (
     build_reconciliation_result,
     derive_settlement_journal_entry_id,
 )
-from pmrp.risk import ReconciliationHealthRule, RiskContext, RiskReconciliationHealthState
+from pmrp.risk import (
+    RISK_RECONCILIATION_UNHEALTHY_STATUS_REASON,
+    ReconciliationHealthRule,
+    RiskContext,
+    RiskReconciliationHealthState,
+)
 from pmrp.schemas.enums import LiquidityRole, OrderType, Side, TimeInForce
 from pmrp.schemas.identifiers import AccountId, ContractId, EventId, FillId
 from pmrp.schemas.numeric import Money
@@ -6441,6 +6446,7 @@ async def _assert_durable_reconciliation_holds_risk_gate() -> None:
             ),
         )
         assert not evaluated.passed
+        assert evaluated.reason_code == RISK_RECONCILIATION_UNHEALTHY_STATUS_REASON
     finally:
         await engine.dispose()
 
