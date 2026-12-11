@@ -196,7 +196,7 @@ def _check_journal_projection(
     after = posting.event.current_position
     _check_economic_legs(
         posting.original_fill,
-        totals,
+        tuple((line.account_code, line.amount) for line in posting.journal.lines),
         tuple(cost_legs),
         before_quantity=prior.quantity if prior else _ZERO,
         after_quantity=after.quantity,
@@ -219,7 +219,7 @@ def _check_journal_projection(
 
 def _check_economic_legs(
     fill: Fill,
-    totals: dict[str, Decimal],
+    actual: tuple[tuple[str, Decimal], ...],
     cost_legs: tuple[Decimal, ...],
     *,
     before_quantity: Decimal,
@@ -241,14 +241,9 @@ def _check_economic_legs(
     require_ledger_amount(opening_value, "original opening cash leg")
     fee = _original_money(fill.fee, currency)
     rebate = _original_money(fill.rebate, currency)
-    if (
-        totals.get(ACCOUNT_CASH) != -direction * (closing_value + opening_value) - fee + rebate
-        or totals.get(ACCOUNT_FEES_PAID, _ZERO) != fee
-        or totals.get(ACCOUNT_REBATES_RECEIVED, _ZERO) != -rebate
-        or len(cost_legs) != int(bool(closing)) + int(bool(opening))
-        or (opening and cost_legs[-1] != direction * opening_value)
-    ):
+    if len(cost_legs) != int(bool(closing)) + int(bool(opening)):
         raise PortfolioProjectionError("legacy journal does not match the original economic legs")
+    expected = [(ACCOUNT_CASH, -direction * (closing_value + opening_value))]
     if closing:
         closed_basis = cost_legs[0]
         if (
@@ -259,11 +254,20 @@ def _check_economic_legs(
             raise PortfolioProjectionError(
                 "legacy close does not reconcile the prior position basis"
             )
-        if (
-            totals.get(ACCOUNT_REALIZED_TRADING_PNL, _ZERO)
-            != direction * closing_value - closed_basis
-        ):
-            raise PortfolioProjectionError("legacy realized PnL does not match the closing leg")
+        expected.extend(
+            (
+                (ACCOUNT_POSITION_COST, closed_basis),
+                (ACCOUNT_REALIZED_TRADING_PNL, direction * closing_value - closed_basis),
+            )
+        )
+    if opening:
+        expected.append((ACCOUNT_POSITION_COST, direction * opening_value))
+    if fee:
+        expected.extend(((ACCOUNT_CASH, -fee), (ACCOUNT_FEES_PAID, fee)))
+    if rebate:
+        expected.extend(((ACCOUNT_CASH, rebate), (ACCOUNT_REBATES_RECEIVED, -rebate)))
+    if actual != tuple(expected):
+        raise PortfolioProjectionError("legacy journal does not match the individual economic legs")
 
 
 def _original_money(value: Money | None, currency: str) -> Decimal:

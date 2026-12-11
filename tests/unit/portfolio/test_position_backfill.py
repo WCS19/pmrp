@@ -20,6 +20,7 @@ from pmrp.portfolio import (
 from pmrp.portfolio.position_backfill import LegacyFillPosting, verify_legacy_position_basis
 from pmrp.schemas.enums import LiquidityRole, Side
 from pmrp.schemas.identifiers import EventId
+from pmrp.schemas.numeric import Money
 from pmrp.schemas.orders import Fill
 from pmrp.schemas.portfolio import Position
 
@@ -130,8 +131,30 @@ def test_backfill_does_not_offset_residual_close_basis_with_a_reversal_opening()
         )
 
 
+def test_backfill_rejects_offsetting_errors_in_separate_cash_lines() -> None:
+    position, (opened,) = _history(
+        (Side.BUY, "2", "0.5"), fee=Money(amount=Decimal("0.1"), currency="USD")
+    )
+    trade_cash, cost, fee_cash, fee = opened.journal.lines
+    changed = opened.journal.model_copy(
+        update={
+            "lines": (
+                trade_cash.model_copy(update={"amount": Decimal("-1.01")}),
+                cost,
+                fee_cash.model_copy(update={"amount": Decimal("-0.09")}),
+                fee,
+            )
+        }
+    )
+    with pytest.raises(PortfolioProjectionError, match="individual economic legs"):
+        verify_legacy_position_basis(
+            position, (LegacyFillPosting(opened.event, changed, opened.original_fill),)
+        )
+
+
 def _history(
     *inputs: tuple[Side, str, str],
+    fee: Money | None = None,
 ) -> tuple[Position, tuple[LegacyFillPosting, ...]]:
     factory = PortfolioEventFactory(
         EventFactory(
@@ -158,6 +181,7 @@ def _history(
             price=Decimal(price),
             quantity=Decimal(quantity),
             liquidity_role=LiquidityRole.UNKNOWN,
+            fee=fee,
             exchange_occurred_at=occurred,
             received_at=occurred,
         )
