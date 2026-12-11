@@ -10,6 +10,7 @@ from pmrp.storage.repositories.canonical_events import CanonicalEventRepository
 from pmrp.storage.repositories.cash_balances import CashBalanceRepository
 from pmrp.storage.repositories.fills import FillRepository
 from pmrp.storage.repositories.journal_entries import JournalEntryRepository
+from pmrp.storage.repositories.orders import OrderRepository
 from pmrp.storage.repositories.outbox import OutboxMessageRepository
 from pmrp.storage.repositories.pnl_attributions import PnlAttributionRepository
 from pmrp.storage.repositories.positions import PositionRepository
@@ -28,6 +29,7 @@ class SqlAlchemyPortfolioUnitOfWork:
         self._cash_balances: CashBalanceRepository | None = None
         self._fills: FillRepository | None = None
         self._journal_entries: JournalEntryRepository | None = None
+        self._orders: OrderRepository | None = None
         self._outbox_messages: OutboxMessageRepository | None = None
         self._pnl_attributions: PnlAttributionRepository | None = None
         self._positions: PositionRepository | None = None
@@ -41,6 +43,7 @@ class SqlAlchemyPortfolioUnitOfWork:
         self._cash_balances = CashBalanceRepository(session)
         self._fills = FillRepository(session)
         self._journal_entries = JournalEntryRepository(session)
+        self._orders = OrderRepository(session)
         self._outbox_messages = OutboxMessageRepository(session)
         self._pnl_attributions = PnlAttributionRepository(session)
         self._positions = PositionRepository(session)
@@ -62,6 +65,7 @@ class SqlAlchemyPortfolioUnitOfWork:
             self._cash_balances = None
             self._fills = None
             self._journal_entries = None
+            self._orders = None
             self._outbox_messages = None
             self._pnl_attributions = None
             self._positions = None
@@ -103,6 +107,15 @@ class SqlAlchemyPortfolioUnitOfWork:
             raise UnitOfWorkStateError("portfolio unit of work is not active")
         _ = self._unit_of_work.session
         return self._journal_entries
+
+    @property
+    def orders(self) -> OrderRepository:
+        """Return the active order claim and execution history repository."""
+
+        if self._orders is None:
+            raise UnitOfWorkStateError("portfolio unit of work is not active")
+        _ = self._unit_of_work.session
+        return self._orders
 
     @property
     def outbox_messages(self) -> OutboxMessageRepository:
