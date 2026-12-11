@@ -96,6 +96,10 @@ from pmrp.portfolio.settlement import (
     derive_settlement_correction_journal_entry_id,
     derive_settlement_journal_entry_id,
 )
+from pmrp.portfolio.settlement_accounting import (
+    SettlementAccountingWorkflow,
+    SettlementPostingResult,
+)
 from pmrp.portfolio.transfers import (
     ACCOUNT_CASH_TRANSFER,
     TRANSFER_REFERENCE_TYPE,
@@ -158,10 +162,12 @@ __all__ = [
     "ReconciliationEventWorkflow",
     "RecordSetReconciliationResult",
     "SettlementAccountingResult",
+    "SettlementAccountingWorkflow",
     "SettlementApplicationResult",
     "SettlementCorrectionAccountingResult",
     "SettlementCorrectionApplicationResult",
     "SettlementPositionProjectionResult",
+    "SettlementPostingResult",
     "apply_balance_correction_once",
     "apply_cash_transfer_once",
     "apply_fee_once",

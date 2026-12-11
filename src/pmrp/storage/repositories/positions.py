@@ -50,6 +50,18 @@ class PositionRepository:
         statement = select(PositionRow).where(PositionRow.position_id == str(position_id))
         return await self._one_or_none(statement)
 
+    async def get_for_update(self, position_id: PositionId | str) -> StoredPosition | None:
+        """Lock a position until the current transaction ends."""
+
+        position_id = _validate_identifier(position_id, PositionId)
+        statement = (
+            select(PositionRow)
+            .where(PositionRow.position_id == str(position_id))
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return await self._one_or_none(statement)
+
     async def get_by_contract(
         self,
         *,

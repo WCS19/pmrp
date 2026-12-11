@@ -5,15 +5,24 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, localcontext
 from typing import cast
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from pmrp.clock import FrozenClock
+from pmrp.events import (
+    DeterministicEventIdentifierGenerator,
+    EventFactory,
+    default_event_type_registry,
+)
 from pmrp.portfolio import (
     ACCOUNT_CASH,
     ACCOUNT_POSITION_COST,
     ACCOUNT_SETTLEMENT_PNL,
     SETTLEMENT_REFERENCE_TYPE,
+    PortfolioEventFactory,
     PortfolioProjectionError,
+    SettlementAccountingWorkflow,
     apply_settlement_correction_once,
     apply_settlement_once,
     apply_settlement_to_position,
@@ -172,6 +181,90 @@ def test_verified_settlement_rejects_unpostable_carried_amount(field: str, label
     settlement = _settlement(winning_outcome_ids=("out_yes",), payout_per_unit="1")
     with pytest.raises(PortfolioProjectionError, match=f"{label} exceeds ledger scale"):
         apply_settlement_to_position_v2(position=position, settlement=settlement, currency="USD")
+
+
+@pytest.mark.asyncio
+async def test_settlement_workflow_returns_existing_journal_without_any_writes() -> None:
+    position = _verified_position(quantity="3", average_entry_price="0.33", carrying_cost="1")
+    settlement = _settlement(winning_outcome_ids=("out_yes",), payout_per_unit="1")
+    original = build_settlement_journal_entry_v2(
+        position=position,
+        settlement=settlement,
+        currency="USD",
+        source_event_id=SOURCE_EVENT_ID,
+        created_at=CREATED_AT,
+    )
+    closed = apply_settlement_to_position_v2(
+        position=position, settlement=settlement, currency="USD"
+    ).position
+    workflow, unit = _settlement_workflow(stored_position=closed, settlement=settlement)
+    unit.journal_entries.get.return_value = original
+    result = await workflow.apply(
+        position_id=position.position_id,
+        settlement_id=settlement.settlement_id,
+        currency="USD",
+        source_event_id=EventId("evt_settlement_redelivery"),
+    )
+    assert not result.applied
+    assert result.journal_entry is original
+    unit.journal_entries.get.assert_awaited_once_with(original.journal_entry_id)
+    unit.positions.save.assert_not_awaited()
+    unit.journal_entries.add.assert_not_awaited()
+    unit.cash_balances.get_by_account_currency_record.assert_not_awaited()
+    unit.canonical_events.add_events.assert_not_awaited()
+    unit.outbox_messages.add_events.assert_not_awaited()
+    unit.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_settlement_workflow_posts_zero_cash_without_cash_projection() -> None:
+    position = _verified_position(quantity="3", average_entry_price="0.33", carrying_cost="1")
+    settlement = _settlement(winning_outcome_ids=("out_no",), payout_per_unit="1")
+    workflow, unit = _settlement_workflow(stored_position=position, settlement=settlement)
+    result = await workflow.apply(
+        position_id=position.position_id,
+        settlement_id=settlement.settlement_id,
+        currency="USD",
+        source_event_id=SOURCE_EVENT_ID,
+    )
+    assert result.applied
+    unit.cash_balances.get_by_account_currency_record.assert_not_awaited()
+    unit.journal_entries.add.assert_awaited_once_with(result.journal_entry)
+    unit.commit.assert_awaited_once()
+    (events,) = unit.canonical_events.add_events.await_args.args
+    unit.outbox_messages.add_events.assert_awaited_once_with(events)
+    (position_event,) = events
+    assert position_event.envelope.causation_id == SOURCE_EVENT_ID
+    assert position_event.current_position.carrying_cost == _money("0")
+    assert position_event.previous_position == position
+    unit.positions.save.assert_awaited_once_with(
+        position_event.current_position, expected_version=position.aggregate_version
+    )
+
+
+def _settlement_workflow(
+    *, stored_position: PositionV2, settlement: Settlement
+) -> tuple[SettlementAccountingWorkflow, MagicMock]:
+    unit = MagicMock()
+    unit.__aenter__.return_value = unit
+    unit.positions.get_for_update = AsyncMock(return_value=stored_position)
+    unit.positions.save = AsyncMock()
+    unit.settlements.get = AsyncMock(return_value=settlement)
+    unit.journal_entries.get = AsyncMock(return_value=None)
+    unit.journal_entries.add = AsyncMock()
+    unit.cash_balances.get_by_account_currency_record = AsyncMock()
+    unit.canonical_events.add_events = AsyncMock()
+    unit.outbox_messages.add_events = AsyncMock()
+    unit.commit = AsyncMock()
+    clock = FrozenClock(CREATED_AT)
+    event_factory = PortfolioEventFactory(
+        EventFactory(
+            clock=clock,
+            registry=default_event_type_registry(),
+            identifier_generator=DeterministicEventIdentifierGenerator(),
+        )
+    )
+    return SettlementAccountingWorkflow(lambda: unit, event_factory, clock), unit
 
 
 def test_build_settlement_journal_entry_balances_long_win() -> None:
