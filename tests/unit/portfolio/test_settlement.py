@@ -37,6 +37,10 @@ from pmrp.portfolio import (
     derive_settlement_correction_journal_entry_id,
     derive_settlement_journal_entry_id,
 )
+from pmrp.portfolio.settlement_corrections import (
+    SettlementPosting,
+    calculate_settlement_payout_correction,
+)
 from pmrp.schemas.identifiers import EventId
 from pmrp.schemas.numeric import Money
 from pmrp.schemas.portfolio import (
@@ -183,6 +187,130 @@ def test_verified_settlement_rejects_unpostable_carried_amount(field: str, label
         apply_settlement_to_position_v2(position=position, settlement=settlement, currency="USD")
 
 
+def test_payout_correction_uses_recorded_proceeds_instead_of_repricing_original() -> None:
+    position = _verified_position(quantity="-3", average_entry_price="0.33", carrying_cost="1")
+    settled = _settlement(winning_outcome_ids=("out_yes",), payout_per_unit="1")
+    originally_paid = _settlement(winning_outcome_ids=("out_yes",), payout_per_unit="0.75")
+    event = _portfolio_event_factory().build_position_changed_event_v2(
+        current_position=apply_settlement_to_position_v2(
+            position=position, settlement=originally_paid, currency="USD"
+        ).position,
+        previous_position=position,
+        causation_id=SOURCE_EVENT_ID,
+    )
+    journal = build_settlement_journal_entry_v2(
+        position=position,
+        settlement=originally_paid,
+        currency="USD",
+        source_event_id=SOURCE_EVENT_ID,
+        created_at=CREATED_AT,
+    )
+    corrected = _corrected_settlement(winning_outcome_ids=("out_no",), payout_per_unit="1")
+    result = calculate_settlement_payout_correction(
+        original=SettlementPosting(settled, journal),
+        original_position_event=event,
+        prior_corrections=(),
+        corrected_settlement=corrected,
+    )
+    assert result.cash_delta == _money("2.25")
+    assert result.realized_pnl_delta == _money("2.25")
+    assert result.original_position_event_id == event.envelope.event_id
+    assert result.original_position_schema_version == 2
+    assert result.original_journal_entry_id == journal.journal_entry_id
+    assert result.previous_journal_entry_id == journal.journal_entry_id
+    incorrect_position = event.current_position.model_copy(update={"realized_pnl": _money("0")})
+    incorrect_event = event.model_copy(update={"current_position": incorrect_position})
+    with pytest.raises(PortfolioProjectionError, match="does not match posted realized PnL"):
+        calculate_settlement_payout_correction(
+            original=SettlementPosting(settled, journal),
+            original_position_event=incorrect_event,
+            prior_corrections=(),
+            corrected_settlement=corrected,
+        )
+
+    later_position = position.model_copy(
+        update={"last_updated_at": SETTLED_AT + timedelta(seconds=1)}
+    )
+    stale_event = event.model_copy(update={"previous_position": later_position})
+    with pytest.raises(PortfolioProjectionError, match="cannot verify the original"):
+        calculate_settlement_payout_correction(
+            original=SettlementPosting(settled, journal),
+            original_position_event=stale_event,
+            prior_corrections=(),
+            corrected_settlement=corrected,
+        )
+
+
+def test_payout_correction_includes_original_v1_and_prior_posting() -> None:
+    position = _position(quantity="3", average_entry_price="0.33")
+    settled = _settlement(winning_outcome_ids=("out_no",), payout_per_unit="1")
+    first = _corrected_settlement(winning_outcome_ids=("out_yes",), payout_per_unit="1")
+    second = _corrected_settlement(
+        settlement_id="set_settlement_correction_002",
+        correction_of_settlement_id=first.settlement_id,
+        winning_outcome_ids=("out_yes",),
+        payout_per_unit="0.5",
+    )
+    event = _portfolio_event_factory().build_position_changed_event(
+        previous_position=position,
+        current_position=apply_settlement_to_position(
+            position=position, settlement=settled, currency="USD"
+        ).position,
+        causation_id=SOURCE_EVENT_ID,
+    )
+    journal = build_settlement_journal_entry(
+        position=position,
+        settlement=settled,
+        currency="USD",
+        source_event_id=SOURCE_EVENT_ID,
+        created_at=CREATED_AT,
+    )
+    first_journal = build_settlement_correction_journal_entry(
+        original_position=position,
+        previous_settlement=settled,
+        corrected_settlement=first.model_copy(update={"payout_per_unit": Decimal("0.8")}),
+        currency="USD",
+        source_event_id=EventId("evt_previous_correction"),
+        created_at=CREATED_AT,
+    )
+    original = SettlementPosting(settled, journal)
+    with pytest.raises(PortfolioProjectionError, match="history is not contiguous"):
+        calculate_settlement_payout_correction(
+            original=original,
+            original_position_event=event,
+            prior_corrections=(),
+            corrected_settlement=second,
+        )
+    result = calculate_settlement_payout_correction(
+        original=original,
+        original_position_event=event,
+        prior_corrections=(SettlementPosting(first, first_journal),),
+        corrected_settlement=second,
+    )
+    assert result.cash_delta == _money("-0.9")
+    assert result.realized_pnl_delta == _money("-0.9")
+    assert result.original_position_schema_version == 1
+    assert result.previous_journal_entry_id == first_journal.journal_entry_id
+    cash, basis, pnl = first_journal.lines
+    invalid_lines = (
+        cash,
+        basis.model_copy(update={"amount": Decimal("0.1")}),
+        pnl.model_copy(update={"amount": Decimal("-2.5")}),
+    )
+    invalid_journal = AccountingJournalEntry.model_validate(
+        {**first_journal.model_dump(), "lines": invalid_lines}
+    )
+    with pytest.raises(
+        PortfolioProjectionError, match="prior payout correction changed position cost"
+    ):
+        calculate_settlement_payout_correction(
+            original=original,
+            original_position_event=event,
+            prior_corrections=(SettlementPosting(first, invalid_journal),),
+            corrected_settlement=second,
+        )
+
+
 @pytest.mark.asyncio
 async def test_settlement_workflow_returns_existing_journal_without_any_writes() -> None:
     position = _verified_position(quantity="3", average_entry_price="0.33", carrying_cost="1")
@@ -257,14 +385,17 @@ def _settlement_workflow(
     unit.outbox_messages.add_events = AsyncMock()
     unit.commit = AsyncMock()
     clock = FrozenClock(CREATED_AT)
-    event_factory = PortfolioEventFactory(
+    return SettlementAccountingWorkflow(lambda: unit, _portfolio_event_factory(), clock), unit
+
+
+def _portfolio_event_factory() -> PortfolioEventFactory:
+    return PortfolioEventFactory(
         EventFactory(
-            clock=clock,
+            clock=FrozenClock(CREATED_AT),
             registry=default_event_type_registry(),
             identifier_generator=DeterministicEventIdentifierGenerator(),
         )
     )
-    return SettlementAccountingWorkflow(lambda: unit, event_factory, clock), unit
 
 
 def test_build_settlement_journal_entry_balances_long_win() -> None:
