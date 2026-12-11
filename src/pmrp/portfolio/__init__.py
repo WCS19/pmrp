@@ -98,6 +98,7 @@ from pmrp.portfolio.settlement import (
 )
 from pmrp.portfolio.settlement_accounting import (
     SettlementAccountingWorkflow,
+    SettlementCorrectionWorkflow,
     SettlementPostingResult,
 )
 from pmrp.portfolio.transfers import (
@@ -166,6 +167,7 @@ __all__ = [
     "SettlementApplicationResult",
     "SettlementCorrectionAccountingResult",
     "SettlementCorrectionApplicationResult",
+    "SettlementCorrectionWorkflow",
     "SettlementPositionProjectionResult",
     "SettlementPostingResult",
     "apply_balance_correction_once",

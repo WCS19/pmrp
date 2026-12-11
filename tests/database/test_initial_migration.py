@@ -30,6 +30,8 @@ from pmrp.portfolio import (
     PortfolioEventFactory,
     PortfolioProjectionError,
     SettlementAccountingWorkflow,
+    SettlementCorrectionWorkflow,
+    SettlementPostingResult,
     apply_fill_to_position_v2,
     build_fill_journal_entry,
     derive_settlement_journal_entry_id,
@@ -4551,6 +4553,120 @@ async def _assert_atomic_settlement_accounting_workflow() -> None:
             assert original_event.envelope.schema_version == 2
             assert original_event.previous_position == position
             assert original_event.current_position == closed
+        correction_time = settled_at + timedelta(seconds=1)
+        first_correction = Settlement(
+            settlement_id="set_atomic_correction",
+            market_id=settlement.market_id,
+            exchange=settlement.exchange,
+            status=SettlementStatus.CORRECTED,
+            winning_outcome_ids=("out_no",),
+            resolved_at=settled_at,
+            finalized_at=settled_at,
+            settled_at=correction_time,
+            payout_per_unit=Decimal(1),
+            source="exchange",
+            correction_of_settlement_id=settlement.settlement_id,
+        )
+        second_correction = Settlement.model_validate(
+            {
+                **first_correction.model_dump(),
+                "settlement_id": "set_atomic_second_correction",
+                "winning_outcome_ids": (fill.outcome_id,),
+                "payout_per_unit": Decimal("0.50"),
+                "settled_at": correction_time + timedelta(seconds=1),
+                "correction_of_settlement_id": first_correction.settlement_id,
+            }
+        )
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
+            await unit.settlements.add(first_correction)
+            await unit.settlements.add(second_correction)
+            await unit.commit()
+        correction_clock = FrozenClock(correction_time + timedelta(seconds=2))
+        correction_workflow = SettlementCorrectionWorkflow(
+            unit_of_work_factory=lambda: SqlAlchemyPortfolioUnitOfWork(
+                session_factory=session_factory
+            ),
+            event_factory=PortfolioEventFactory(
+                EventFactory(
+                    clock=correction_clock,
+                    registry=default_event_type_registry(),
+                    identifier_generator=DeterministicEventIdentifierGenerator(event_counter=200),
+                )
+            ),
+            clock=correction_clock,
+        )
+
+        async def apply_correction(
+            target: Settlement, source_id: EventId
+        ) -> SettlementPostingResult:
+            return await correction_workflow.apply(
+                position_id=position.position_id,
+                original_settlement_id=settlement.settlement_id,
+                original_position_event_id=original_event.envelope.event_id,
+                corrected_settlement_id=target.settlement_id,
+                source_event_id=source_id,
+            )
+
+        correction_failed = EventId("evt_atomic_settlement_correction_failed")
+        with (
+            patch.object(OutboxMessageRepository, "add_events", append_then_fail),
+            pytest.raises(RuntimeError, match="settlement publication failed"),
+        ):
+            await apply_correction(first_correction, correction_failed)
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
+            assert await unit.positions.get(position.position_id) == closed
+            assert await unit.journal_entries.get_by_source_event(correction_failed) is None
+            cash = await unit.cash_balances.get_record("cash_atomic_settlement")
+            assert cash is not None
+            assert cash.balance.total == Decimal(102)
+
+        first_posted = await apply_correction(
+            first_correction, EventId("evt_atomic_correction_first")
+        )
+        last_source = EventId("evt_atomic_correction_second")
+        last_posted = await apply_correction(second_correction, last_source)
+        duplicate_first = await apply_correction(
+            first_correction, EventId("evt_atomic_correction_retry")
+        )
+        assert first_posted.applied
+        assert last_posted.applied
+        assert not duplicate_first.applied
+        assert duplicate_first.journal_entry == first_posted.journal_entry
+        assert all(
+            line.amount == 0
+            for posting in (first_posted, last_posted)
+            for line in posting.journal_entry.lines
+            if line.account_code == ACCOUNT_POSITION_COST
+        )
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
+            corrected_position = await unit.positions.get(position.position_id)
+            assert isinstance(corrected_position, PositionV2)
+            assert corrected_position.aggregate_version == 4
+            assert corrected_position.carrying_cost.amount == 0
+            assert corrected_position.realized_pnl.amount == Decimal("0.10")
+            assert await unit.journal_entries.get(journal_id) == applied.journal_entry
+            cash = await unit.cash_balances.get_record("cash_atomic_settlement")
+            assert cash is not None
+            assert cash.balance.total == Decimal(101)
+            assert cash.aggregate_version == 3
+        async with engine.connect() as connection:
+            evidence_row = await connection.execute(
+                text(
+                    "SELECT e.payload->'envelope'->'attributes', e.payload = o.payload "
+                    "FROM pmrp_event.canonical_events e "
+                    "JOIN pmrp_event.outbox_messages o ON e.event_id = o.event_id "
+                    "WHERE e.causation_id = :source AND e.event_type = 'portfolio.position_changed'"
+                ),
+                {"source": str(last_source)},
+            )
+            attributes, outbox_matches = evidence_row.one()
+            assert outbox_matches
+            assert attributes == {
+                "original_position_event_id": str(original_event.envelope.event_id),
+                "original_position_schema_version": 2,
+                "original_settlement_journal_id": journal_id,
+                "previous_settlement_journal_id": first_posted.journal_entry.journal_entry_id,
+            }
     finally:
         await engine.dispose()
 
