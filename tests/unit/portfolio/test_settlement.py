@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, localcontext
+from typing import cast
 
 import pytest
 
@@ -16,11 +17,13 @@ from pmrp.portfolio import (
     apply_settlement_correction_once,
     apply_settlement_once,
     apply_settlement_to_position,
+    apply_settlement_to_position_v2,
     build_journal_pnl_attribution,
     build_settlement_accounting_result,
     build_settlement_correction_accounting_result,
     build_settlement_correction_journal_entry,
     build_settlement_journal_entry,
+    build_settlement_journal_entry_v2,
     derive_cash_balance_id,
     derive_settlement_correction_journal_entry_id,
     derive_settlement_journal_entry_id,
@@ -31,6 +34,7 @@ from pmrp.schemas.portfolio import (
     AccountingJournalEntry,
     CashBalance,
     Position,
+    PositionV2,
     Settlement,
     SettlementStatus,
 )
@@ -44,6 +48,130 @@ FINALIZED_AT = datetime(2026, 9, 26, 14, 5, tzinfo=UTC)
 SETTLED_AT = datetime(2026, 9, 26, 14, 10, tzinfo=UTC)
 CREATED_AT = datetime(2026, 9, 26, 14, 10, 1, tzinfo=UTC)
 SOURCE_EVENT_ID = EventId("evt_settlement_journal_001")
+
+
+@pytest.mark.parametrize(
+    ("quantity", "winner", "cash", "signed_basis", "pnl"),
+    [
+        ("3", "out_yes", "3", "1", "2"),
+        ("3", "out_no", "0", "1", "-1"),
+        ("-3", "out_yes", "-3", "-1", "-2"),
+        ("-3", "out_no", "0", "-1", "1"),
+    ],
+)
+def test_verified_settlement_clears_full_basis(
+    quantity: str, winner: str, cash: str, signed_basis: str, pnl: str
+) -> None:
+    position = _verified_position(
+        quantity=quantity, average_entry_price="0.333333333333333333", carrying_cost="1"
+    )
+    settlement = _settlement(winning_outcome_ids=(winner,), payout_per_unit="1")
+    projected = apply_settlement_to_position_v2(
+        position=position, settlement=settlement, currency="USD"
+    )
+    journal = build_settlement_journal_entry_v2(
+        position=position,
+        settlement=settlement,
+        currency="USD",
+        source_event_id=SOURCE_EVENT_ID,
+        created_at=CREATED_AT,
+    )
+    accounting = projected.settlement_accounting
+    assert accounting.cash_delta == _money(cash)
+    assert accounting.position_cost_basis == _money(signed_basis)
+    assert accounting.settlement_pnl == _money(pnl)
+    assert accounting.settled_quantity == Decimal("3")
+    assert projected.position.quantity == Decimal("0")
+    assert projected.position.carrying_cost == _money("0")
+    assert projected.position.realized_pnl == _money(pnl)
+    assert projected.position.average_entry_price is None
+    assert projected.position.opened_at is None
+    assert projected.position.aggregate_version == position.aggregate_version + 1
+    assert projected.position.last_updated_at == SETTLED_AT
+    assert _line_amounts(journal) == [
+        (ACCOUNT_CASH, Decimal(cash)),
+        (ACCOUNT_POSITION_COST, Decimal(signed_basis).copy_negate()),
+        (ACCOUNT_SETTLEMENT_PNL, Decimal(pnl).copy_negate()),
+    ]
+    assert journal.journal_entry_id == derive_settlement_journal_entry_id(position, settlement)
+
+
+def test_verified_settlement_retains_wide_basis_under_low_ambient_precision() -> None:
+    position = _verified_position(
+        quantity="10000000000000000000",
+        average_entry_price="0.4",
+        carrying_cost="4000000000000000000.000000000000000001",
+        realized_pnl=_money("0.000000000000000003"),
+    )
+    settlement = _settlement(winning_outcome_ids=("out_yes",), payout_per_unit="1")
+    with localcontext() as context:
+        context.prec = 4
+        result = apply_settlement_to_position_v2(
+            position=position, settlement=settlement, currency="USD"
+        )
+        journal = build_settlement_journal_entry_v2(
+            position=position,
+            settlement=settlement,
+            currency="USD",
+            source_event_id=SOURCE_EVENT_ID,
+            created_at=CREATED_AT,
+        )
+
+    assert result.position.realized_pnl == _money("6000000000000000000.000000000000000002")
+    assert _line_amounts(journal) == [
+        (ACCOUNT_CASH, Decimal("10000000000000000000")),
+        (ACCOUNT_POSITION_COST, Decimal("-4000000000000000000.000000000000000001")),
+        (ACCOUNT_SETTLEMENT_PNL, Decimal("-5999999999999999999.999999999999999999")),
+    ]
+
+
+def test_verified_settlement_rejects_unpostable_cash_leg() -> None:
+    position = _verified_position(
+        quantity="0.000000000000000001", average_entry_price="0", carrying_cost="0"
+    )
+    settlement = _settlement(winning_outcome_ids=("out_yes",), payout_per_unit="0.5")
+    with pytest.raises(PortfolioProjectionError, match="settlement cash leg exceeds ledger scale"):
+        apply_settlement_to_position_v2(position=position, settlement=settlement, currency="USD")
+
+
+def test_verified_settlement_rejects_unverified_position() -> None:
+    position = _position(quantity="3", average_entry_price="0.33")
+    settlement = _settlement(winning_outcome_ids=("out_yes",), payout_per_unit="1")
+    with pytest.raises(PortfolioProjectionError, match="requires a verified carrying cost"):
+        apply_settlement_to_position_v2(
+            position=cast("PositionV2", position), settlement=settlement, currency="USD"
+        )
+
+
+def test_verified_settlement_rejects_stale_settlement() -> None:
+    position = _verified_position(
+        quantity="3",
+        average_entry_price="0.33",
+        carrying_cost="1",
+        last_updated_at=SETTLED_AT + timedelta(seconds=1),
+    )
+    settlement = _settlement(winning_outcome_ids=("out_yes",), payout_per_unit="1")
+    with pytest.raises(PortfolioProjectionError, match="older than the position update horizon"):
+        apply_settlement_to_position_v2(position=position, settlement=settlement, currency="USD")
+    with pytest.raises(PortfolioProjectionError, match="older than the position update horizon"):
+        build_settlement_journal_entry_v2(
+            position=position,
+            settlement=settlement,
+            currency="USD",
+            source_event_id=SOURCE_EVENT_ID,
+            created_at=CREATED_AT,
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "label"), [("fees_paid", "fees paid"), ("rebates_received", "rebates received")]
+)
+def test_verified_settlement_rejects_unpostable_carried_amount(field: str, label: str) -> None:
+    position = _verified_position(quantity="3", average_entry_price="0.33", carrying_cost="1")
+    position = PositionV2.model_validate({**position.model_dump(), field: _money("1e-19")})
+    settlement = _settlement(winning_outcome_ids=("out_yes",), payout_per_unit="1")
+    with pytest.raises(PortfolioProjectionError, match=f"{label} exceeds ledger scale"):
+        apply_settlement_to_position_v2(position=position, settlement=settlement, currency="USD")
 
 
 def test_build_settlement_journal_entry_balances_long_win() -> None:
@@ -578,6 +706,25 @@ def _position(
         opened_at=OPENED_AT,
         last_updated_at=last_updated_at,
         aggregate_version=1,
+    )
+
+
+def _verified_position(
+    *,
+    quantity: str,
+    average_entry_price: str,
+    carrying_cost: str,
+    realized_pnl: Money | None = None,
+    last_updated_at: datetime = UPDATED_AT,
+) -> PositionV2:
+    legacy = _position(
+        quantity=quantity,
+        average_entry_price=average_entry_price,
+        realized_pnl=realized_pnl,
+        last_updated_at=last_updated_at,
+    )
+    return PositionV2.model_validate(
+        {**legacy.model_dump(), "carrying_cost": _money(carrying_cost)}
     )
 
 

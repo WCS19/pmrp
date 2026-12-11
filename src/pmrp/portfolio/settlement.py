@@ -5,10 +5,11 @@ from __future__ import annotations
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from typing import Final
 
 from pmrp.portfolio.balances import CashBalanceProjectionResult, apply_journal_to_cash_balance
+from pmrp.portfolio.carrying_cost import ledger_arithmetic_context, require_ledger_amount
 from pmrp.portfolio.errors import PortfolioProjectionError
 from pmrp.portfolio.journal import (
     ACCOUNT_CASH,
@@ -22,6 +23,7 @@ from pmrp.schemas.portfolio import (
     CashBalance,
     JournalLine,
     Position,
+    PositionV2,
     Settlement,
     SettlementStatus,
 )
@@ -44,10 +46,10 @@ class SettlementAccountingResult:
 
 
 @dataclass(frozen=True, slots=True)
-class SettlementPositionProjectionResult:
+class SettlementPositionProjectionResult[PositionT: Position | PositionV2 = Position]:
     """Result of closing one canonical position through settlement."""
 
-    position: Position
+    position: PositionT
     settlement_accounting: SettlementAccountingResult
 
 
@@ -238,6 +240,88 @@ def apply_settlement_to_position(
     )
 
 
+def apply_settlement_to_position_v2(
+    *,
+    position: PositionV2,
+    settlement: Settlement,
+    currency: str,
+) -> SettlementPositionProjectionResult[PositionV2]:
+    """Settle a verified position and consume its entire remaining carrying cost."""
+
+    currency = validate_currency(currency)
+    with localcontext(ledger_arithmetic_context()):
+        accounting = _build_verified_settlement_accounting(
+            position=position, settlement=settlement, currency=currency
+        )
+        assert settlement.settled_at is not None
+        require_ledger_amount(position.realized_pnl.amount, "position realized PnL")
+        require_ledger_amount(position.fees_paid.amount, "fees paid")
+        require_ledger_amount(position.rebates_received.amount, "rebates received")
+        realized_total = position.realized_pnl.amount + accounting.settlement_pnl.amount
+        require_ledger_amount(realized_total, "cumulative realized PnL")
+    zero = Money(amount=_ZERO, currency=currency)
+    return SettlementPositionProjectionResult(
+        position=PositionV2(
+            position_id=position.position_id,
+            exchange=position.exchange,
+            account_id=position.account_id,
+            market_id=position.market_id,
+            contract_id=position.contract_id,
+            outcome_id=position.outcome_id,
+            quantity=_ZERO,
+            average_entry_price=None,
+            carrying_cost=zero,
+            realized_pnl=Money(amount=realized_total, currency=currency),
+            unrealized_pnl=zero,
+            fees_paid=position.fees_paid,
+            rebates_received=position.rebates_received,
+            opened_at=None,
+            last_updated_at=settlement.settled_at,
+            aggregate_version=position.aggregate_version + 1,
+        ),
+        settlement_accounting=accounting,
+    )
+
+
+def _build_verified_settlement_accounting(
+    *,
+    position: PositionV2,
+    settlement: Settlement,
+    currency: str,
+) -> SettlementAccountingResult:
+    if not isinstance(position, PositionV2):
+        raise PortfolioProjectionError("v2 settlement requires a verified carrying cost")
+    _validate_settlement_position(
+        position,
+        settlement,
+        currency=currency,
+        allowed_statuses=frozenset({SettlementStatus.SETTLED}),
+    )
+    assert settlement.settled_at is not None
+    if settlement.settled_at < position.last_updated_at:
+        raise PortfolioProjectionError(
+            "settlement settled_at is older than the position update horizon"
+        )
+    assert settlement.payout_per_unit is not None
+    require_ledger_amount(position.quantity, "position quantity")
+    require_ledger_amount(position.carrying_cost.amount, "carrying cost")
+    require_ledger_amount(settlement.payout_per_unit, "settlement payout per unit")
+    basis = position.carrying_cost.amount
+    signed_basis = basis.copy_negate() if position.quantity < _ZERO and basis else basis
+    winning_position = position.outcome_id in settlement.winning_outcome_ids
+    cash_delta = position.quantity * settlement.payout_per_unit if winning_position else _ZERO
+    settlement_pnl = cash_delta - signed_basis
+    require_ledger_amount(cash_delta, "settlement cash leg")
+    require_ledger_amount(settlement_pnl, "settlement PnL")
+    return SettlementAccountingResult(
+        cash_delta=Money(amount=cash_delta, currency=currency),
+        position_cost_basis=Money(amount=signed_basis, currency=currency),
+        settlement_pnl=Money(amount=settlement_pnl, currency=currency),
+        settled_quantity=position.quantity.copy_abs(),
+        winning_position=winning_position,
+    )
+
+
 def apply_settlement_once(
     *,
     position: Position,
@@ -311,6 +395,39 @@ def build_settlement_journal_entry(
         settlement=settlement,
         currency=currency,
     )
+    return _settlement_journal_entry(
+        position, settlement, result, source_event_id=source_event_id, created_at=created_at
+    )
+
+
+def build_settlement_journal_entry_v2(
+    *,
+    position: PositionV2,
+    settlement: Settlement,
+    currency: str,
+    source_event_id: EventId,
+    created_at: datetime,
+) -> AccountingJournalEntry:
+    """Build a settlement journal from verified carrying cost under exact arithmetic."""
+
+    currency = validate_currency(currency)
+    with localcontext(ledger_arithmetic_context()):
+        result = _build_verified_settlement_accounting(
+            position=position, settlement=settlement, currency=currency
+        )
+        return _settlement_journal_entry(
+            position, settlement, result, source_event_id=source_event_id, created_at=created_at
+        )
+
+
+def _settlement_journal_entry(
+    position: Position | PositionV2,
+    settlement: Settlement,
+    result: SettlementAccountingResult,
+    *,
+    source_event_id: EventId,
+    created_at: datetime,
+) -> AccountingJournalEntry:
     assert settlement.settled_at is not None
 
     return AccountingJournalEntry(
@@ -496,7 +613,9 @@ def build_settlement_correction_journal_entry(
     )
 
 
-def derive_settlement_journal_entry_id(position: Position, settlement: Settlement) -> str:
+def derive_settlement_journal_entry_id(
+    position: Position | PositionV2, settlement: Settlement
+) -> str:
     """Derive a stable journal entry identifier for one position settlement."""
 
     digest = canonical_sha256(
@@ -529,7 +648,7 @@ def derive_settlement_correction_journal_entry_id(
 
 
 def _validate_settlement_position(
-    position: Position,
+    position: Position | PositionV2,
     settlement: Settlement,
     *,
     currency: str,
