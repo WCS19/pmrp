@@ -64,6 +64,7 @@ def calculate_settlement_payout_correction(
         or event.source_fill_id is not None
         or event.envelope.causation_id != journal.source_event_id
         or settled_position.last_updated_at != journal.occurred_at
+        or settled_position.last_updated_at < position.last_updated_at
         or settlement.status is not SettlementStatus.SETTLED
         or settlement.exchange != position.exchange
         or settlement.market_id != position.market_id

@@ -228,6 +228,18 @@ def test_payout_correction_uses_recorded_proceeds_instead_of_repricing_original(
             corrected_settlement=corrected,
         )
 
+    later_position = position.model_copy(
+        update={"last_updated_at": SETTLED_AT + timedelta(seconds=1)}
+    )
+    stale_event = event.model_copy(update={"previous_position": later_position})
+    with pytest.raises(PortfolioProjectionError, match="cannot verify the original"):
+        calculate_settlement_payout_correction(
+            original=SettlementPosting(settled, journal),
+            original_position_event=stale_event,
+            prior_corrections=(),
+            corrected_settlement=corrected,
+        )
+
 
 def test_payout_correction_includes_original_v1_and_prior_posting() -> None:
     position = _position(quantity="3", average_entry_price="0.33")
@@ -256,7 +268,7 @@ def test_payout_correction_includes_original_v1_and_prior_posting() -> None:
     first_journal = build_settlement_correction_journal_entry(
         original_position=position,
         previous_settlement=settled,
-        corrected_settlement=first,
+        corrected_settlement=first.model_copy(update={"payout_per_unit": Decimal("0.8")}),
         currency="USD",
         source_event_id=EventId("evt_previous_correction"),
         created_at=CREATED_AT,
@@ -275,10 +287,28 @@ def test_payout_correction_includes_original_v1_and_prior_posting() -> None:
         prior_corrections=(SettlementPosting(first, first_journal),),
         corrected_settlement=second,
     )
-    assert result.cash_delta == _money("-1.5")
-    assert result.realized_pnl_delta == _money("-1.5")
+    assert result.cash_delta == _money("-0.9")
+    assert result.realized_pnl_delta == _money("-0.9")
     assert result.original_position_schema_version == 1
     assert result.previous_journal_entry_id == first_journal.journal_entry_id
+    cash, basis, pnl = first_journal.lines
+    invalid_lines = (
+        cash,
+        basis.model_copy(update={"amount": Decimal("0.1")}),
+        pnl.model_copy(update={"amount": Decimal("-2.5")}),
+    )
+    invalid_journal = AccountingJournalEntry.model_validate(
+        {**first_journal.model_dump(), "lines": invalid_lines}
+    )
+    with pytest.raises(
+        PortfolioProjectionError, match="prior payout correction changed position cost"
+    ):
+        calculate_settlement_payout_correction(
+            original=original,
+            original_position_event=event,
+            prior_corrections=(SettlementPosting(first, invalid_journal),),
+            corrected_settlement=second,
+        )
 
 
 @pytest.mark.asyncio
