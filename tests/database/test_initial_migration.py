@@ -4420,6 +4420,46 @@ async def _assert_atomic_fill_accounting_workflow() -> None:
             assert updated.quantity == 4
             assert updated.carrying_cost.amount == Decimal("1.80")
             assert updated.aggregate_version == 2
+
+        batch_first = _repository_fill("atomic_batch_first")
+        batch_second = _repository_fill("atomic_batch_second")
+        first_source = EventId("evt_atomic_batch_first")
+        second_source = EventId("evt_atomic_batch_second")
+
+        async def post_batch(last_source: EventId) -> None:
+            async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
+                for item, event_id in ((batch_first, first_source), (batch_second, last_source)):
+                    posted = await workflow.apply_in_transaction(
+                        unit,
+                        item,
+                        currency="USD",
+                        source_event_id=event_id,
+                        require_cash_balance=True,
+                    )
+                    assert posted.applied
+                await unit.commit()
+
+        with pytest.raises(DuplicateRecordError):
+            await post_batch(source)
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
+            assert await unit.journal_entries.get_by_source_event(first_source) is None
+            assert await unit.positions.get(updated.position_id) == updated
+            for item in (batch_first, batch_second):
+                assert (
+                    await unit.fills.get_by_exchange_key(
+                        exchange=item.exchange,
+                        account_id=item.account_id,
+                        exchange_fill_id=item.exchange_fill_id,
+                    )
+                    is None
+                )
+        await post_batch(second_source)
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
+            batched = await unit.positions.get(updated.position_id)
+            assert isinstance(batched, PositionV2)
+            assert batched.quantity == 8
+            assert batched.carrying_cost.amount == Decimal("3.60")
+            assert batched.aggregate_version == 4
     finally:
         await engine.dispose()
 
