@@ -48,10 +48,10 @@ from pmrp.risk import (
     RiskContext,
     RiskReconciliationHealthState,
 )
-from pmrp.schemas.enums import LiquidityRole, OrderType, Side, TimeInForce
+from pmrp.schemas.enums import LiquidityRole, OrderStatus, OrderType, Side, TimeInForce
 from pmrp.schemas.identifiers import AccountId, ContractId, EventId, FillId
 from pmrp.schemas.numeric import Money
-from pmrp.schemas.orders import Fill, OrderIntent
+from pmrp.schemas.orders import Fill, Order, OrderIntent, OrderStateTransition
 from pmrp.schemas.portfolio import (
     EXACT_JOURNAL_PNL_ATTRIBUTION_VERSION,
     CashBalance,
@@ -349,6 +349,7 @@ def test_migrations_upgrade_downgrade_and_reupgrade_empty_database() -> None:
         True,
     )
     asyncio.run(_assert_order_storage_constraints())
+    asyncio.run(_assert_atomic_order_claim_and_history())
     assert asyncio.run(_fills_registry_state()) == (
         True,
         ("exchange_occurred_at", "fill_id"),
@@ -3326,6 +3327,83 @@ async def _order_storage_state() -> tuple[
                 bool(inserted_transition[0]),
                 bool(inserted_transition[1]),
             )
+    finally:
+        await engine.dispose()
+
+
+async def _assert_atomic_order_claim_and_history() -> None:
+    engine = create_database_engine(
+        database_config_from_environment(os.environ, fallback_url=None),
+    )
+    session_factory = create_session_factory(engine)
+    occurred = datetime(2026, 7, 29, 12, tzinfo=UTC)
+    states = (
+        OrderStatus.CREATED,
+        OrderStatus.RISK_PENDING,
+        OrderStatus.APPROVED,
+        OrderStatus.SUBMITTING,
+        OrderStatus.SUBMITTED,
+        OrderStatus.ACCEPTED,
+        OrderStatus.FILLED,
+    )
+    order = Order(
+        order_id="ord_atomic_history",
+        exchange="kalshi",
+        account_id="acct_paper_history",
+        market_id="mkt_paper_history",
+        contract_id="ctr_paper_history",
+        outcome_id="out_yes",
+        side=Side.BUY,
+        quantity="1",
+        filled_quantity="1",
+        remaining_quantity="0",
+        limit_price="0.50",
+        average_fill_price="0.40",
+        order_type=OrderType.LIMIT,
+        time_in_force=TimeInForce.IOC,
+        post_only=False,
+        reduce_only=False,
+        status=OrderStatus.FILLED,
+        client_order_id="atomic-history",
+        created_at=occurred,
+        last_updated_at=occurred,
+        aggregate_version=len(states),
+    )
+    rival = order.model_copy(update={"average_fill_price": Decimal("0.42")})
+    history = tuple(
+        OrderStateTransition(
+            transition_id=f"transition_atomic_order_history_{index}",
+            order_id=order.order_id,
+            previous_status=states[index - 1] if index else None,
+            current_status=state,
+            occurred_at=occurred,
+            source_event_id=EventId(f"evt_atomic_order_history_{index}"),
+            aggregate_version_before=index,
+            aggregate_version_after=index + 1,
+        )
+        for index, state in enumerate(states)
+    )
+
+    async def claim(candidate: Order) -> bool:
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
+            claimed = await unit.orders.claim(candidate)
+            if claimed:
+                await unit.orders.add_initial_history(candidate, history)
+                await unit.commit()
+            return claimed
+
+    try:
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
+            assert await unit.orders.claim(order)
+            await unit.orders.add_initial_history(order, history)
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
+            assert await unit.orders.get(order.order_id) is None
+            assert await unit.orders.list_history(order.order_id) == ()
+        first_won, second_won = await asyncio.gather(claim(order), claim(rival))
+        assert first_won != second_won
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
+            assert await unit.orders.get(order.order_id) == (order if first_won else rival)
+            assert await unit.orders.list_history(order.order_id) == history
     finally:
         await engine.dispose()
 
