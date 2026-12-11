@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from pmrp.schemas.enums import OrderStatus, OrderType, Side, TimeInForce
 from pmrp.schemas.identifiers import OrderId
-from pmrp.schemas.orders import Order, OrderStateTransition
+from pmrp.schemas.orders import Order, OrderStateTransition, validate_initial_order_history
 from pmrp.storage.errors import InvariantViolationError, classify_storage_error
 from pmrp.storage.models import OrderRow, OrderStateTransitionRow
 
@@ -25,9 +25,15 @@ class OrderRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def claim(self, order: Order) -> bool:
-        """Insert the order in the caller's transaction without overwriting a claim."""
+    async def claim(self, order: Order, transitions: tuple[OrderStateTransition, ...]) -> bool:
+        """Insert the order and its complete history without overwriting a claim."""
 
+        if len(transitions) > _MAX_HISTORY:
+            raise InvariantViolationError("order history exceeds its limit")
+        try:
+            validate_initial_order_history(order, transitions)
+        except ValueError as exc:
+            raise InvariantViolationError(str(exc)) from None
         statement = (
             insert(OrderRow)
             .values(**_order_values(order))
@@ -36,9 +42,14 @@ class OrderRepository:
         )
         try:
             result = await self._session.execute(statement)
+            if result.scalar_one_or_none() is None:
+                return False
+            for transition in transitions:
+                self._session.add(OrderStateTransitionRow(**transition.model_dump()))
+            await self._session.flush()
         except SQLAlchemyError as exc:
             raise classify_storage_error(exc) from None
-        return result.scalar_one_or_none() is not None
+        return True
 
     async def get(self, order_id: OrderId | str) -> Order | None:
         """Read a committed or transaction-local order projection."""
@@ -51,39 +62,6 @@ class OrderRepository:
             raise classify_storage_error(exc) from None
         row = result.scalar_one_or_none()
         return None if row is None else order_from_row(row)
-
-    async def add_initial_history(
-        self, order: Order, transitions: tuple[OrderStateTransition, ...]
-    ) -> None:
-        """Persist a newly claimed order's full contiguous history without committing."""
-
-        if not transitions or len(transitions) > _MAX_HISTORY:
-            raise InvariantViolationError("order history is empty or exceeds its limit")
-        previous: OrderStatus | None = None
-        occurred_at = order.created_at
-        for version, transition in enumerate(transitions):
-            if (
-                transition.order_id != order.order_id
-                or transition.previous_status != previous
-                or transition.occurred_at < occurred_at
-                or transition.aggregate_version_before != version
-                or transition.aggregate_version_after != version + 1
-            ):
-                raise InvariantViolationError("order history is not contiguous")
-            previous = transition.current_status
-            occurred_at = transition.occurred_at
-        if (
-            len(transitions) != order.aggregate_version
-            or previous is not order.status
-            or occurred_at != order.last_updated_at
-        ):
-            raise InvariantViolationError("order history does not match the claimed order")
-        try:
-            for transition in transitions:
-                self._session.add(OrderStateTransitionRow(**transition.model_dump()))
-            await self._session.flush()
-        except SQLAlchemyError as exc:
-            raise classify_storage_error(exc) from None
 
     async def list_history(self, order_id: OrderId | str) -> tuple[OrderStateTransition, ...]:
         """Read an order's version-ordered history, refusing a truncated result."""

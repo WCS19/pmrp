@@ -3386,23 +3386,29 @@ async def _assert_atomic_order_claim_and_history() -> None:
 
     async def claim(candidate: Order) -> bool:
         async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
-            claimed = await unit.orders.claim(candidate)
+            second_started.set()
+            claimed = await unit.orders.claim(candidate, history)
             if claimed:
-                await unit.orders.add_initial_history(candidate, history)
                 await unit.commit()
             return claimed
 
+    second_started = asyncio.Event()
     try:
         async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
-            assert await unit.orders.claim(order)
-            await unit.orders.add_initial_history(order, history)
+            assert await unit.orders.claim(order, history)
         async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
             assert await unit.orders.get(order.order_id) is None
             assert await unit.orders.list_history(order.order_id) == ()
-        first_won, second_won = await asyncio.gather(claim(order), claim(rival))
-        assert first_won != second_won
         async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
-            assert await unit.orders.get(order.order_id) == (order if first_won else rival)
+            assert await unit.orders.claim(order, history)
+            contender = asyncio.create_task(claim(rival))
+            await asyncio.wait_for(second_started.wait(), timeout=5)
+            finished, _ = await asyncio.wait({contender}, timeout=0.05)
+            assert not finished
+            await unit.commit()
+        assert not await asyncio.wait_for(contender, timeout=5)
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
+            assert await unit.orders.get(order.order_id) == order
             assert await unit.orders.list_history(order.order_id) == history
     finally:
         await engine.dispose()
