@@ -149,6 +149,11 @@ def test_paper_lifecycle_requires_actual_risk_terms_and_balanced_quantities() ->
         lifecycle.project(approval.model_copy(update={"decision": wrong_decision}), plan)
     with pytest.raises(SimulationInputError, match="quantities do not account"):
         lifecycle.project(approval, replace(plan, cancelled_quantity=Decimal("0")))
+    future_event = approval.envelope.model_copy(update={"occurred_at": NOW + timedelta(seconds=1)})
+    with pytest.raises(SimulationInputError, match="does not match the approved order"):
+        lifecycle.project(approval.model_copy(update={"envelope": future_event}), plan)
+    with pytest.raises(SimulationInputError, match="does not match the plan evidence"):
+        lifecycle.project(approval, replace(plan, snapshot_hash="sha256:changed"))
 
 
 def test_unfilled_fok_publishes_no_fill_and_retains_terminal_history() -> None:
@@ -160,7 +165,24 @@ def test_unfilled_fok_publishes_no_fill_and_retains_terminal_history() -> None:
     assert outcome.order.status is OrderStatus.CANCELLED
     assert outcome.order.remaining_quantity == order.quantity
     assert outcome.order.average_fill_price is None
+    assert outcome.snapshot_hash == plan.snapshot_hash
     assert outcome.transitions[-1].reason_code == "paper_fok_unfilled"
+
+
+def test_order_reporting_average_works_when_cumulative_notional_is_wider_than_the_ledger() -> None:
+    order = _order(quantity=Decimal("6e19"), limit_price=Decimal("3"))
+    book = _book(
+        bids=(),
+        asks=(
+            OrderBookLevel(price="2", quantity="3e19"),
+            OrderBookLevel(price="3", quantity="3e19"),
+        ),
+    )
+    factory = _event_factory()
+    plan = _planner().plan(order, book, claimed_plan=None)
+    outcome = PaperOrderLifecycle(factory).project(_approved_event(order, factory), plan)
+    assert outcome.order.status is OrderStatus.FILLED
+    assert outcome.order.average_fill_price == Decimal("2.5")
 
 
 @pytest.mark.parametrize(

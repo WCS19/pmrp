@@ -7,8 +7,8 @@ from datetime import datetime
 from decimal import Decimal, localcontext
 
 from pmrp.events import EventFactory
-from pmrp.paper.execution import PaperFillPlan
-from pmrp.portfolio.carrying_cost import ledger_arithmetic_context, reporting_average
+from pmrp.paper.execution import PaperFillPlan, validate_paper_fill_plan
+from pmrp.portfolio.carrying_cost import ledger_arithmetic_context, reporting_average_from_notional
 from pmrp.schemas.enums import OrderStatus, RiskDecisionStatus, TimeInForce
 from pmrp.schemas.events import (
     ORDER_FILLED_EVENT_TYPE,
@@ -31,6 +31,7 @@ class PaperOrderOutcome:
     """A complete proposed order history, with one accounting input per fill."""
 
     order: Order
+    snapshot_hash: str
     transitions: tuple[OrderStateTransition, ...]
     fill_events: tuple[PaperOrderFillEvent, ...]
 
@@ -54,6 +55,7 @@ class PaperOrderLifecycle:
             or approved.quantity != decision.approved_quantity
             or approved.limit_price != decision.approved_limit_price
             or approved.approved_at != decision.evaluated_at
+            or approval.envelope.occurred_at != decision.evaluated_at
             or approved.approval_expires_at != decision.approval_expires_at
             or approved.order_id != plan.order_id
             or canonical_sha256(approved) != plan.approval_hash
@@ -71,6 +73,7 @@ class PaperOrderLifecycle:
                 "paper plan does not match the approved order",
                 reason_code="paper_plan_lineage_invalid",
             )
+        validate_paper_fill_plan(plan)
         transitions: list[OrderStateTransition] = []
         events: list[PaperOrderFillEvent] = []
 
@@ -103,7 +106,7 @@ class PaperOrderLifecycle:
                 filled_quantity=filled,
                 remaining_quantity=approved.quantity - filled,
                 limit_price=approved.limit_price,
-                average_fill_price=reporting_average(notional, open_quantity=filled),
+                average_fill_price=reporting_average_from_notional(notional, quantity=filled),
                 order_type=approved.order_type,
                 time_in_force=approved.time_in_force,
                 post_only=approved.post_only,
@@ -183,7 +186,7 @@ class PaperOrderLifecycle:
                 ):
                     advance(status, evaluated, cancellation_source, reason)
             final_order = projection(filled=filled, notional=notional)
-        return PaperOrderOutcome(final_order, tuple(transitions), tuple(events))
+        return PaperOrderOutcome(final_order, plan.snapshot_hash, tuple(transitions), tuple(events))
 
 
 def _transition(
