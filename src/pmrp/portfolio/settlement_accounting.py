@@ -21,6 +21,7 @@ from pmrp.portfolio.settlement import (
 from pmrp.portfolio.settlement_corrections import (
     SettlementPosting,
     project_settlement_payout_correction,
+    validate_settlement_payout_history,
 )
 from pmrp.portfolio.workflow import PortfolioEventStore, PortfolioEventUnitOfWork
 from pmrp.schemas.events import (
@@ -236,7 +237,12 @@ class SettlementCorrectionWorkflow:
             prior = await _posted_correction_history(unit, position, root)
             for posting in prior:
                 if posting.settlement.settlement_id == corrected_settlement_id:
+                    validate_settlement_payout_history(
+                        original=root, original_position_event=event, prior_corrections=prior
+                    )
                     return SettlementPostingResult(posting.journal, applied=False)
+            if len(prior) == _MAX_CORRECTION_STEPS:
+                raise PortfolioProjectionError("settlement correction history is at capacity")
             corrected = await unit.settlements.get(corrected_settlement_id)
             if corrected is None:
                 raise PortfolioProjectionError("corrected settlement is unavailable")

@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+import pmrp.portfolio.settlement_accounting as settlement_accounting
 from pmrp.clock import FrozenClock
 from pmrp.events import (
     DeterministicEventIdentifierGenerator,
@@ -401,7 +402,9 @@ async def test_settlement_workflow_posts_zero_cash_without_cash_projection() -> 
 
 
 @pytest.mark.asyncio
-async def test_correction_workflow_checks_latest_posted_history_and_idempotency() -> None:
+async def test_correction_workflow_checks_latest_posted_history_and_idempotency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     initial = _verified_position(quantity="3", average_entry_price="0.33", carrying_cost="1")
     original = _settlement(winning_outcome_ids=("out_no",), payout_per_unit="1")
     corrected = _corrected_settlement(winning_outcome_ids=("out_no",), payout_per_unit="1")
@@ -455,6 +458,17 @@ async def test_correction_workflow_checks_latest_posted_history_and_idempotency(
     assert await apply(corrected) == correction
     with pytest.raises(PortfolioProjectionError, match="history is not contiguous"):
         await apply(sibling)
+    with monkeypatch.context() as limits:
+        limits.setattr(settlement_accounting, "_MAX_CORRECTION_STEPS", 1)
+        assert await apply(corrected) == correction
+        with pytest.raises(PortfolioProjectionError, match="history is at capacity"):
+            await apply(sibling)
+    posted[correction.journal_entry_id] = correction.model_copy(
+        update={"reference_id": sibling.settlement_id}
+    )
+    with pytest.raises(PortfolioProjectionError, match="lineage does not match"):
+        await apply(corrected)
+    posted[correction.journal_entry_id] = correction
     sibling_journal_id = derive_settlement_correction_journal_entry_id(
         original_position=initial, previous_settlement=original, corrected_settlement=sibling
     )

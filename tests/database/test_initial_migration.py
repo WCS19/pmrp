@@ -4650,6 +4650,16 @@ async def _assert_atomic_settlement_accounting_workflow() -> None:
             assert cash.balance.total == Decimal(101)
             assert cash.aggregate_version == 3
         async with engine.connect() as connection:
+            correction_rollback = await connection.execute(
+                text(
+                    "SELECT (SELECT count(*) FROM pmrp_event.canonical_events "
+                    "WHERE causation_id = :failure), "
+                    "(SELECT count(*) FROM pmrp_event.outbox_messages "
+                    "WHERE payload->'envelope'->>'causation_id' = :failure)"
+                ),
+                {"failure": str(correction_failed)},
+            )
+            assert tuple(correction_rollback.one()) == (0, 0)
             evidence_row = await connection.execute(
                 text(
                     "SELECT e.payload->'envelope'->'attributes', e.payload = o.payload "
