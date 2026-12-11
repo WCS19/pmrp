@@ -436,6 +436,14 @@ class _OrderFillEvent(CanonicalModel):
         if (
             not 0 < fill.quantity <= order.filled_quantity <= order.quantity
             or (
+                transition.previous_status is OrderStatus.ACCEPTED
+                and fill.quantity != order.filled_quantity
+            )
+            or (
+                transition.previous_status is OrderStatus.PARTIALLY_FILLED
+                and fill.quantity >= order.filled_quantity
+            )
+            or (
                 order.status is OrderStatus.FILLED
                 and (order.filled_quantity != order.quantity or order.remaining_quantity != 0)
             )

@@ -74,6 +74,38 @@ def test_fill_event_rejects_inconsistent_execution_evidence(
         OrderPartiallyFilledEvent.model_validate(values)
 
 
+def test_fill_event_rejects_fabricated_or_missing_prior_fills() -> None:
+    envelope, fill, order, transition = _fixtures(OrderStatus.FILLED, ORDER_FILLED_EVENT_TYPE)
+    with pytest.raises(ValidationError, match="quantities"):
+        OrderFilledEvent(
+            envelope=envelope,
+            fill=fill.model_copy(update={"quantity": Decimal("1")}),
+            order=order,
+            transition=transition,
+        )
+    with pytest.raises(ValidationError, match="quantities"):
+        OrderFilledEvent(
+            envelope=envelope,
+            fill=fill,
+            order=order,
+            transition=transition.model_copy(
+                update={"previous_status": OrderStatus.PARTIALLY_FILLED}
+            ),
+        )
+
+
+@pytest.mark.parametrize("quantity", [Decimal("1"), Decimal("3")])
+def test_cancel_race_can_complete_an_order_with_or_without_prior_fills(quantity: Decimal) -> None:
+    envelope, fill, order, transition = _fixtures(OrderStatus.FILLED, ORDER_FILLED_EVENT_TYPE)
+    event = OrderFilledEvent(
+        envelope=envelope,
+        fill=fill.model_copy(update={"quantity": quantity}),
+        order=order,
+        transition=transition.model_copy(update={"previous_status": OrderStatus.CANCELLING}),
+    )
+    assert event.fill.quantity == quantity
+
+
 def _fixtures(
     status: OrderStatus, event_type: str
 ) -> tuple[EventEnvelope, Fill, Order, OrderStateTransition]:
@@ -132,7 +164,7 @@ def _fixtures(
         outcome_id=order.outcome_id,
         side=order.side,
         price="0.4",
-        quantity="1",
+        quantity="3" if complete else "1",
         liquidity_role=LiquidityRole.TAKER,
         exchange_occurred_at=NOW,
         received_at=NOW,
