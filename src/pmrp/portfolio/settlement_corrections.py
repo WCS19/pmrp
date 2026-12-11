@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal, localcontext
 
 from pmrp.portfolio.carrying_cost import ledger_arithmetic_context, require_ledger_amount
@@ -16,7 +17,13 @@ from pmrp.portfolio.settlement import (
 from pmrp.schemas.events import PositionChangedEvent, PositionChangedEventV2
 from pmrp.schemas.identifiers import EventId
 from pmrp.schemas.numeric import Money
-from pmrp.schemas.portfolio import AccountingJournalEntry, Settlement, SettlementStatus
+from pmrp.schemas.portfolio import (
+    AccountingJournalEntry,
+    JournalLine,
+    PositionV2,
+    Settlement,
+    SettlementStatus,
+)
 
 _ZERO = Decimal(0)
 _ACCOUNTS = frozenset({ACCOUNT_CASH, ACCOUNT_POSITION_COST, ACCOUNT_SETTLEMENT_PNL})
@@ -40,6 +47,16 @@ class SettlementPayoutCorrection:
     original_position_schema_version: int
     cash_delta: Money
     realized_pnl_delta: Money
+    previous_realized_pnl: Money
+
+
+@dataclass(frozen=True, slots=True)
+class SettlementCorrectionProjection:
+    """Exact position and journal changes derived from the recorded posting history."""
+
+    position: PositionV2
+    journal_entry: AccountingJournalEntry
+    correction: SettlementPayoutCorrection
 
 
 def calculate_settlement_payout_correction(
@@ -133,6 +150,10 @@ def calculate_settlement_payout_correction(
         delta = corrected_proceeds - proceeds
         require_ledger_amount(delta, "settlement payout correction")
         money_delta = Money(amount=delta, currency=currency)
+        previous_realized = settled_position.realized_pnl.amount + (
+            proceeds - recorded[ACCOUNT_CASH]
+        )
+        require_ledger_amount(previous_realized, "previous realized PnL")
     return SettlementPayoutCorrection(
         original_journal_entry_id=journal.journal_entry_id,
         previous_journal_entry_id=previous.journal.journal_entry_id,
@@ -140,7 +161,94 @@ def calculate_settlement_payout_correction(
         original_position_schema_version=event.envelope.schema_version,
         cash_delta=money_delta,
         realized_pnl_delta=money_delta,
+        previous_realized_pnl=Money(amount=previous_realized, currency=currency),
     )
+
+
+def project_settlement_payout_correction(
+    *,
+    position: PositionV2,
+    original: SettlementPosting,
+    original_position_event: PositionChangedEvent | PositionChangedEventV2,
+    prior_corrections: tuple[SettlementPosting, ...],
+    corrected_settlement: Settlement,
+    source_event_id: EventId,
+    created_at: datetime,
+) -> SettlementCorrectionProjection:
+    """Project a verified flat position and a payout-only journal delta."""
+
+    accounted = original_position_event.current_position
+    previous = prior_corrections[-1] if prior_corrections else original
+    if (
+        not isinstance(position, PositionV2)
+        or position.quantity
+        or position.carrying_cost.amount
+        or position.position_id != accounted.position_id
+        or position.exchange != accounted.exchange
+        or position.account_id != accounted.account_id
+        or position.market_id != accounted.market_id
+        or position.contract_id != accounted.contract_id
+        or position.outcome_id != accounted.outcome_id
+        or position.aggregate_version != accounted.aggregate_version + len(prior_corrections)
+        or position.last_updated_at != previous.journal.occurred_at
+    ):
+        raise PortfolioProjectionError("current position does not match posted settlement history")
+    correction = calculate_settlement_payout_correction(
+        original=original,
+        original_position_event=original_position_event,
+        prior_corrections=prior_corrections,
+        corrected_settlement=corrected_settlement,
+    )
+    if position.realized_pnl != correction.previous_realized_pnl:
+        raise PortfolioProjectionError("current realized PnL does not match posted history")
+    currency = correction.cash_delta.currency
+    occurred_at = corrected_settlement.settled_at
+    assert occurred_at is not None
+    with localcontext(ledger_arithmetic_context()):
+        realized_pnl = position.realized_pnl.amount + correction.realized_pnl_delta.amount
+        require_ledger_amount(realized_pnl, "corrected cumulative realized PnL")
+        journal = AccountingJournalEntry(
+            journal_entry_id=derive_settlement_correction_journal_entry_id(
+                original_position=accounted,
+                previous_settlement=previous.settlement,
+                corrected_settlement=corrected_settlement,
+            ),
+            occurred_at=occurred_at,
+            source_event_id=source_event_id,
+            reference_type=SETTLEMENT_REFERENCE_TYPE,
+            reference_id=corrected_settlement.settlement_id,
+            lines=(
+                JournalLine(
+                    account_code=ACCOUNT_CASH,
+                    amount=correction.cash_delta.amount,
+                    currency=currency,
+                    description="Settlement correction cash delta.",
+                ),
+                JournalLine(
+                    account_code=ACCOUNT_POSITION_COST,
+                    amount=_ZERO,
+                    currency=currency,
+                    description="Settlement correction leaves position cost cleared.",
+                ),
+                JournalLine(
+                    account_code=ACCOUNT_SETTLEMENT_PNL,
+                    amount=-correction.realized_pnl_delta.amount,
+                    currency=currency,
+                    description="Settlement correction PnL delta.",
+                ),
+            ),
+            description=f"Settlement payout correction for {position.position_id}.",
+            created_at=created_at,
+        )
+    updated = PositionV2.model_validate(
+        {
+            **position.model_dump(),
+            "realized_pnl": Money(amount=realized_pnl, currency=currency),
+            "last_updated_at": occurred_at,
+            "aggregate_version": position.aggregate_version + 1,
+        }
+    )
+    return SettlementCorrectionProjection(updated, journal, correction)
 
 
 def _posting_amounts(
