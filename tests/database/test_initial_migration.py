@@ -4415,7 +4415,7 @@ async def _assert_atomic_settlement_accounting_workflow() -> None:
     position = apply_fill_to_position_v2(None, fill, currency="USD").position
     settled_at = fill.received_at + timedelta(minutes=1)
     settlement = Settlement(
-        settlement_id="settle_atomic",
+        settlement_id="set_atomic",
         market_id=fill.market_id,
         exchange=fill.exchange,
         status=SettlementStatus.SETTLED,
