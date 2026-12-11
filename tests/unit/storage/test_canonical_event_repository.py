@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from traceback import format_exception
 
 import pytest
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
+from sqlalchemy.sql import ClauseElement
 
 from pmrp.schemas.enums import (
     DataQualityFlag,
@@ -16,15 +19,20 @@ from pmrp.schemas.enums import (
     TimeInForce,
 )
 from pmrp.schemas.events import (
+    PORTFOLIO_POSITION_CHANGED_EVENT_TYPE,
     RISK_CHECK_REQUESTED_EVENT_TYPE,
     EventEnvelope,
+    PositionChangedEvent,
+    PositionChangedEventV2,
     RiskCheckRequestedEvent,
 )
 from pmrp.schemas.identifiers import AccountId, ContractId, MarketId, StrategyId
+from pmrp.schemas.numeric import Money
 from pmrp.schemas.orders import OrderIntent
+from pmrp.schemas.portfolio import Position, PositionV2
 from pmrp.schemas.risk import RiskInputSnapshot
 from pmrp.schemas.serialization import canonical_sha256
-from pmrp.storage import PersistenceTimeoutError
+from pmrp.storage import InvariantViolationError, PersistenceTimeoutError
 from pmrp.storage.models import CanonicalEventRow, EventIdRow
 from pmrp.storage.repositories import CanonicalEventRepository, canonical_event_to_rows
 
@@ -99,6 +107,111 @@ async def test_repository_add_event_classifies_sqlalchemy_flush_errors() -> None
         await repository.add_event(_risk_check_requested_event())
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [1, 2])
+async def test_repository_loads_versioned_position_event(version: int) -> None:
+    event = _position_changed_event(version)
+    _, row = canonical_event_to_rows(event)
+    session = _FakeSession(row=row)
+    repository = CanonicalEventRepository(session)  # type: ignore[arg-type]
+
+    assert await repository.get_position_change(event.envelope.event_id) == event
+    (statement,) = session.statements
+    sql = str(
+        statement.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})
+    )
+    assert "canonical_events.occurred_at = pmrp_event.event_ids.occurred_at" in sql
+    assert "canonical_events.event_id = pmrp_event.event_ids.event_id" in sql
+    assert "event_ids.event_id = 'evt_position_repo'" in sql
+    assert "canonical_events.event_type = 'portfolio.position_changed'" in sql
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("column", "replacement", "message"),
+    [
+        ("payload_hash", "wrong", "does not match"),
+        ("causation_id", "evt_other", "does not match"),
+        ("schema_version", 1, "invalid stored"),
+        ("schema_version", 9, "unsupported stored"),
+        ("payload", {"invalid": True}, "does not match"),
+    ],
+)
+async def test_repository_rejects_inconsistent_position_event(
+    column: str, replacement: object, message: str
+) -> None:
+    event = _position_changed_event(2)
+    _, row = canonical_event_to_rows(event)
+    setattr(row, column, replacement)
+    session = _FakeSession(row=row)
+    repository = CanonicalEventRepository(session)  # type: ignore[arg-type]
+    with pytest.raises(InvariantViolationError, match=message):
+        await repository.get_position_change(event.envelope.event_id)
+
+
+@pytest.mark.asyncio
+async def test_repository_does_not_invent_missing_position_event() -> None:
+    repository = CanonicalEventRepository(_FakeSession())  # type: ignore[arg-type]
+    assert await repository.get_position_change("evt_position_missing") is None
+
+
+@pytest.mark.asyncio
+async def test_repository_verifies_stored_json_before_normalization() -> None:
+    event = _position_changed_event(2)
+    _, row = canonical_event_to_rows(event)
+    row.payload["envelope"]["occurred_at"] = "2026-09-22T12:00:00+00:00"
+    repository = CanonicalEventRepository(_FakeSession(row=row))  # type: ignore[arg-type]
+    with pytest.raises(InvariantViolationError, match="does not match its payload hash"):
+        await repository.get_position_change(event.envelope.event_id)
+
+
+@pytest.mark.asyncio
+async def test_position_lookup_omits_driver_details_from_traceback() -> None:
+    detail = "private-driver-detail"
+    session = _FakeSession(execute_error=SQLAlchemyTimeoutError(detail))
+    repository = CanonicalEventRepository(session)  # type: ignore[arg-type]
+    with pytest.raises(PersistenceTimeoutError, match="timed out") as failure:
+        await repository.get_position_change("evt_position_missing")
+    assert detail not in "".join(format_exception(failure.value))
+
+
+def _position_changed_event(version: int) -> PositionChangedEvent | PositionChangedEventV2:
+    amount = Money(amount=Decimal("0"), currency="USD")
+    position = Position(
+        position_id="pos_repository_audit",
+        exchange="kalshi",
+        account_id=ACCOUNT_ID,
+        market_id=MARKET_ID,
+        contract_id=CONTRACT_ID,
+        outcome_id="out_yes",
+        quantity=Decimal("0"),
+        realized_pnl=amount,
+        unrealized_pnl=amount,
+        fees_paid=amount,
+        rebates_received=amount,
+        last_updated_at=NOW,
+        aggregate_version=2,
+    )
+    envelope = EventEnvelope(
+        event_id="evt_position_repo",
+        event_type=PORTFOLIO_POSITION_CHANGED_EVENT_TYPE,
+        schema_version=version,
+        occurred_at=NOW,
+        received_at=NOW,
+        published_at=NOW,
+        producer="portfolio",
+        exchange=position.exchange,
+        market_id=position.market_id,
+        account_id=position.account_id,
+        causation_id="evt_settlement",
+        correlation_id="corr_position_repository",
+    )
+    if version == 1:
+        return PositionChangedEvent(envelope=envelope, current_position=position)
+    position_v2 = PositionV2.model_validate({**position.model_dump(), "carrying_cost": amount})
+    return PositionChangedEventV2(envelope=envelope, current_position=position_v2)
+
+
 def _risk_check_requested_event() -> RiskCheckRequestedEvent:
     return RiskCheckRequestedEvent(
         envelope=EventEnvelope(
@@ -169,11 +282,20 @@ def _input_snapshot() -> RiskInputSnapshot:
 
 
 class _FakeSession:
-    def __init__(self, *, flush_error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        flush_error: Exception | None = None,
+        execute_error: Exception | None = None,
+        row: CanonicalEventRow | None = None,
+    ) -> None:
         self.added: list[EventIdRow | CanonicalEventRow] = []
+        self.statements: list[ClauseElement] = []
         self.flushed = 0
         self.committed = 0
         self._flush_error = flush_error
+        self._execute_error = execute_error
+        self._row = row
 
     def add(self, row: EventIdRow | CanonicalEventRow) -> None:
         self.added.append(row)
@@ -182,3 +304,12 @@ class _FakeSession:
         if self._flush_error is not None:
             raise self._flush_error
         self.flushed += 1
+
+    async def execute(self, statement: ClauseElement) -> _FakeSession:
+        if self._execute_error is not None:
+            raise self._execute_error
+        self.statements.append(statement)
+        return self
+
+    def scalar_one_or_none(self) -> CanonicalEventRow | None:
+        return self._row

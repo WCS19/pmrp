@@ -4521,7 +4521,7 @@ async def _assert_atomic_settlement_accounting_workflow() -> None:
         async with engine.connect() as connection:
             emitted = await connection.execute(
                 text(
-                    "SELECT e.event_type, e.correlation_id, e.payload = o.payload "
+                    "SELECT e.event_type, e.correlation_id, e.payload = o.payload, e.event_id "
                     "FROM pmrp_event.canonical_events e "
                     "JOIN pmrp_event.outbox_messages o ON e.event_id = o.event_id "
                     "WHERE e.causation_id = :source ORDER BY e.event_type"
@@ -4544,6 +4544,13 @@ async def _assert_atomic_settlement_accounting_workflow() -> None:
                 {"failure": str(failure)},
             )
             assert tuple(rolled_back.one()) == (0, 0)
+        async with SqlAlchemyPortfolioUnitOfWork(session_factory=session_factory) as unit:
+            assert await unit.canonical_events.get_position_change(rows[0][3]) is None
+            original_event = await unit.canonical_events.get_position_change(rows[1][3])
+            assert original_event is not None
+            assert original_event.envelope.schema_version == 2
+            assert original_event.previous_position == position
+            assert original_event.current_position == closed
     finally:
         await engine.dispose()
 

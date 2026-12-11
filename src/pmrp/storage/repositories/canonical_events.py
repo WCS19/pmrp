@@ -4,11 +4,18 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from pmrp.schemas.events import EventEnvelope
-from pmrp.schemas.serialization import canonical_sha256, to_canonical_data
+from pmrp.schemas.events import (
+    PORTFOLIO_POSITION_CHANGED_EVENT_TYPE,
+    EventEnvelope,
+    PositionChangedEvent,
+    PositionChangedEventV2,
+)
+from pmrp.schemas.identifiers import EventId
+from pmrp.schemas.serialization import canonical_json, canonical_sha256, to_canonical_data
 from pmrp.storage.errors import InvariantViolationError, classify_storage_error
 from pmrp.storage.models import CanonicalEventRow, EventIdRow
 from pmrp.storage.repositories.event_contracts import (
@@ -40,6 +47,62 @@ class CanonicalEventRepository:
             await self._session.flush()
         except SQLAlchemyError as exc:
             raise classify_storage_error(exc) from exc
+
+    async def get_position_change(
+        self, event_id: EventId | str
+    ) -> PositionChangedEvent | PositionChangedEventV2 | None:
+        """Read and verify a historical position-change event by global ID."""
+
+        identifier = event_id if type(event_id) is EventId else EventId(event_id)
+        statement = (
+            select(CanonicalEventRow)
+            .join_from(
+                EventIdRow,
+                CanonicalEventRow,
+                (CanonicalEventRow.event_id == EventIdRow.event_id)
+                & (CanonicalEventRow.occurred_at == EventIdRow.occurred_at),
+            )
+            .where(
+                EventIdRow.event_id == str(identifier),
+                CanonicalEventRow.event_type == PORTFOLIO_POSITION_CHANGED_EVENT_TYPE,
+            )
+        )
+        try:
+            result = await self._session.execute(statement)
+        except SQLAlchemyError as exc:
+            raise classify_storage_error(exc) from None
+        row = result.scalar_one_or_none()
+        if row is None:
+            return None
+        return _position_change_from_row(row)
+
+
+def _position_change_from_row(
+    row: CanonicalEventRow,
+) -> PositionChangedEvent | PositionChangedEventV2:
+    model: type[PositionChangedEvent] | type[PositionChangedEventV2]
+    match row.schema_version:
+        case 1:
+            model = PositionChangedEvent
+        case 2:
+            model = PositionChangedEventV2
+        case _:
+            raise InvariantViolationError("unsupported stored position event schema version")
+    try:
+        if canonical_sha256(row.payload) != row.payload_hash:
+            raise InvariantViolationError("stored position event does not match its payload hash")
+        event = model.model_validate_json(canonical_json(row.payload))
+    except (TypeError, ValueError):
+        raise InvariantViolationError("invalid stored position event payload") from None
+    envelope = event.envelope
+    if (
+        envelope.event_id != row.event_id
+        or envelope.occurred_at != row.occurred_at
+        or envelope.causation_id != row.causation_id
+        or canonical_sha256(event) != row.payload_hash
+    ):
+        raise InvariantViolationError("stored position event does not match its index or hash")
+    return event
 
 
 def canonical_event_to_rows(
