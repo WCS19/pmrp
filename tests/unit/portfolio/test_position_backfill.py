@@ -71,14 +71,16 @@ def test_backfill_holds_a_nonzero_residual_after_a_complete_close() -> None:
     journal = closed.journal.model_copy(
         update={
             "lines": (
-                cash.model_copy(update={"amount": Decimal("1.4")}),
+                cash,
                 cost.model_copy(update={"amount": Decimal("-0.9")}),
-                pnl,
+                pnl.model_copy(update={"amount": Decimal("-0.6")}),
             )
         }
     )
-    with pytest.raises(PortfolioProjectionError, match="cost account does not reconcile"):
-        verify_legacy_position_basis(position, (opened, LegacyFillPosting(closed.event, journal)))
+    with pytest.raises(PortfolioProjectionError, match="close does not reconcile"):
+        verify_legacy_position_basis(
+            position, (opened, LegacyFillPosting(closed.event, journal, closed.original_fill))
+        )
 
 
 def test_backfill_holds_inexact_posted_amounts_instead_of_rounding() -> None:
@@ -87,6 +89,45 @@ def test_backfill_holds_inexact_posted_amounts_instead_of_rounding() -> None:
         PortfolioProjectionError, match="historical journal line exceeds ledger scale"
     ):
         verify_legacy_position_basis(position, (opened,))
+    rounded = opened.journal.model_copy(
+        update={
+            "lines": tuple(
+                line.model_copy(update={"amount": Decimal("0")}) for line in opened.journal.lines
+            )
+        }
+    )
+    with pytest.raises(
+        PortfolioProjectionError, match="original opening cash leg exceeds ledger scale"
+    ):
+        verify_legacy_position_basis(
+            position, (LegacyFillPosting(opened.event, rounded, opened.original_fill),)
+        )
+
+
+def test_backfill_does_not_offset_residual_close_basis_with_a_reversal_opening() -> None:
+    position, (opened, reversed_posting) = _history((Side.BUY, "2", "0.5"), (Side.SELL, "3", "0.5"))
+    assert verify_legacy_position_basis(
+        position, (opened, reversed_posting)
+    ).position.carrying_cost.amount == Decimal("0.5")
+    cash, closing_cost, pnl, opening_cost = reversed_posting.journal.lines
+    wrong = reversed_posting.journal.model_copy(
+        update={
+            "lines": (
+                cash,
+                closing_cost.model_copy(update={"amount": Decimal("-0.999999999999999999")}),
+                pnl.model_copy(update={"amount": Decimal("-1e-18")}),
+                opening_cost,
+            )
+        }
+    )
+    with pytest.raises(PortfolioProjectionError, match="close does not reconcile"):
+        verify_legacy_position_basis(
+            position,
+            (
+                opened,
+                LegacyFillPosting(reversed_posting.event, wrong, reversed_posting.original_fill),
+            ),
+        )
 
 
 def _history(
@@ -131,7 +172,7 @@ def _history(
             source_fill_id=fill.fill_id,
             causation_id=source,
         )
-        postings.append(LegacyFillPosting(event, journal))
+        postings.append(LegacyFillPosting(event, journal, fill))
         prior = projection.position
     assert prior is not None
     return prior, tuple(postings)

@@ -13,6 +13,7 @@ from pmrp.portfolio.carrying_cost import (
 )
 from pmrp.portfolio.errors import PortfolioProjectionError
 from pmrp.portfolio.journal import (
+    ACCOUNT_CASH,
     ACCOUNT_FEES_PAID,
     ACCOUNT_POSITION_COST,
     ACCOUNT_REALIZED_TRADING_PNL,
@@ -20,9 +21,11 @@ from pmrp.portfolio.journal import (
     FILL_REFERENCE_TYPE,
     derive_fill_journal_entry_id_from_fill_id,
 )
+from pmrp.schemas.enums import Side
 from pmrp.schemas.events import PositionChangedEvent
 from pmrp.schemas.identifiers import EventId
 from pmrp.schemas.numeric import Money
+from pmrp.schemas.orders import Fill
 from pmrp.schemas.portfolio import AccountingJournalEntry, Position, PositionV2
 from pmrp.schemas.serialization import canonical_sha256
 
@@ -36,6 +39,7 @@ class LegacyFillPosting:
 
     event: PositionChangedEvent
     journal: AccountingJournalEntry
+    original_fill: Fill
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,7 +80,9 @@ def verify_legacy_position_basis(
             if journal.journal_entry_id in seen:
                 raise PortfolioProjectionError("legacy position history repeats a posting")
             seen.add(journal.journal_entry_id)
-            signed_basis += _check_journal_projection(posting, prior=prior, currency=currency)
+            signed_basis += _check_journal_projection(
+                posting, prior=prior, signed_basis=signed_basis, currency=currency
+            )
             require_ledger_amount(signed_basis, "historical carrying cost")
             require_ledger_amount(after.quantity, "historical quantity")
             if (
@@ -92,6 +98,7 @@ def verify_legacy_position_basis(
                     "event_hash": canonical_sha256(event),
                     "journal_id": journal.journal_entry_id,
                     "journal_hash": canonical_sha256(journal),
+                    "original_fill_hash": canonical_sha256(posting.original_fill),
                 }
             )
         if not _same_legacy_projection(prior, position):
@@ -122,6 +129,7 @@ def _validate_posting(
     posting: LegacyFillPosting, *, prior: Position | None, version: int, currency: str
 ) -> Position:
     event, journal = posting.event, posting.journal
+    fill = posting.original_fill
     after = event.current_position
     envelope = event.envelope
     if (
@@ -137,6 +145,13 @@ def _validate_posting(
         or event.source_fill_id is None
         or journal.reference_type != FILL_REFERENCE_TYPE
         or journal.reference_id != event.source_fill_id
+        or fill.fill_id != event.source_fill_id
+        or fill.exchange != after.exchange
+        or fill.account_id != after.account_id
+        or fill.market_id != after.market_id
+        or fill.contract_id != after.contract_id
+        or fill.outcome_id != after.outcome_id
+        or fill.exchange_occurred_at != journal.occurred_at
         or journal.journal_entry_id
         != derive_fill_journal_entry_id_from_fill_id(event.source_fill_id)
     ):
@@ -163,19 +178,31 @@ def _same_legacy_projection(left: Position | None, right: Position | None) -> bo
 
 
 def _check_journal_projection(
-    posting: LegacyFillPosting, *, prior: Position | None, currency: str
+    posting: LegacyFillPosting, *, prior: Position | None, signed_basis: Decimal, currency: str
 ) -> Decimal:
     totals: dict[str, Decimal] = {}
+    cost_legs = []
     for line in posting.journal.lines:
         if line.currency != currency:
             raise PortfolioProjectionError("legacy position journal uses a different currency")
         require_ledger_amount(line.amount, "historical journal line")
         totals[line.account_code] = totals.get(line.account_code, _ZERO) + line.amount
+        if line.account_code == ACCOUNT_POSITION_COST:
+            cost_legs.append(line.amount)
     if ACCOUNT_POSITION_COST not in totals or sum(totals.values(), _ZERO):
         raise PortfolioProjectionError(
             "legacy position journal has missing or unbalanced cost postings"
         )
     after = posting.event.current_position
+    _check_economic_legs(
+        posting.original_fill,
+        totals,
+        tuple(cost_legs),
+        before_quantity=prior.quantity if prior else _ZERO,
+        after_quantity=after.quantity,
+        signed_basis=signed_basis,
+        currency=currency,
+    )
     if (
         after.realized_pnl.amount - (prior.realized_pnl.amount if prior else _ZERO)
         != -totals.get(ACCOUNT_REALIZED_TRADING_PNL, _ZERO)
@@ -188,3 +215,61 @@ def _check_journal_projection(
             "legacy position journal does not match projected accounting"
         )
     return totals[ACCOUNT_POSITION_COST]
+
+
+def _check_economic_legs(
+    fill: Fill,
+    totals: dict[str, Decimal],
+    cost_legs: tuple[Decimal, ...],
+    *,
+    before_quantity: Decimal,
+    after_quantity: Decimal,
+    signed_basis: Decimal,
+    currency: str,
+) -> None:
+    require_ledger_amount(fill.quantity, "original fill quantity")
+    require_ledger_amount(fill.price, "original fill price")
+    direction = Decimal(1) if fill.side == Side.BUY else Decimal(-1)
+    if after_quantity != before_quantity + direction * fill.quantity:
+        raise PortfolioProjectionError("legacy quantity change does not match the original fill")
+    closing = (
+        min(before_quantity.copy_abs(), fill.quantity) if before_quantity * direction < 0 else _ZERO
+    )
+    opening = fill.quantity - closing
+    closing_value, opening_value = closing * fill.price, opening * fill.price
+    require_ledger_amount(closing_value, "original closing cash leg")
+    require_ledger_amount(opening_value, "original opening cash leg")
+    fee = _original_money(fill.fee, currency)
+    rebate = _original_money(fill.rebate, currency)
+    if (
+        totals.get(ACCOUNT_CASH) != -direction * (closing_value + opening_value) - fee + rebate
+        or totals.get(ACCOUNT_FEES_PAID, _ZERO) != fee
+        or totals.get(ACCOUNT_REBATES_RECEIVED, _ZERO) != -rebate
+        or len(cost_legs) != int(bool(closing)) + int(bool(opening))
+        or (opening and cost_legs[-1] != direction * opening_value)
+    ):
+        raise PortfolioProjectionError("legacy journal does not match the original economic legs")
+    if closing:
+        closed_basis = cost_legs[0]
+        if (
+            (closing == before_quantity.copy_abs() and closed_basis != -signed_basis)
+            or closed_basis * signed_basis > 0
+            or closed_basis.copy_abs() > signed_basis.copy_abs()
+        ):
+            raise PortfolioProjectionError(
+                "legacy close does not reconcile the prior position basis"
+            )
+        if (
+            totals.get(ACCOUNT_REALIZED_TRADING_PNL, _ZERO)
+            != direction * closing_value - closed_basis
+        ):
+            raise PortfolioProjectionError("legacy realized PnL does not match the closing leg")
+
+
+def _original_money(value: Money | None, currency: str) -> Decimal:
+    if value is None:
+        return _ZERO
+    if value.currency != currency:
+        raise PortfolioProjectionError("original fill uses a different currency")
+    require_ledger_amount(value.amount, "original fill fee or rebate")
+    return value.amount
