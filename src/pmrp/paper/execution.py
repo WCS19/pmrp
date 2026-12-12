@@ -196,24 +196,6 @@ class PaperFillPlanner:
                 raise _invalid("paper_book_stale", "paper book is stale or future-dated")
 
 
-def validate_paper_fill_plan(plan: PaperFillPlan) -> None:
-    """Verify that each fill commits to the plan's immutable market evidence."""
-
-    for index, fill in enumerate(plan.fills):
-        expected = _paper_fill_id(
-            fill, index=index, approval_hash=plan.approval_hash, snapshot_hash=plan.snapshot_hash
-        )
-        if (
-            fill.fill_id != expected
-            or fill.exchange_fill_id != str(expected)
-            or fill.exchange_occurred_at != plan.evaluated_at
-            or fill.received_at != plan.evaluated_at
-        ):
-            raise _invalid(
-                "paper_fill_plan_mismatch", "paper fill does not match the plan evidence"
-            )
-
-
 def _paper_fill_id(
     fill: Fill,
     *,
