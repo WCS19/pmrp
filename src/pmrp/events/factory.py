@@ -98,9 +98,13 @@ class EventFactory:
         quality_flags: tuple[DataQualityFlag, ...] = (),
         attributes: Mapping[str, object] | None = None,
         schema_version: int | None = None,
+        event_id: EventId | None = None,
+        published_at: datetime | None = None,
     ) -> EventEnvelope:
-        published_at = self._clock.now()
-        event_id = self._identifier_generator.event_id(published_at)
+        published_at = published_at if published_at is not None else self._clock.now()
+        event_id = (
+            event_id if event_id is not None else self._identifier_generator.event_id(published_at)
+        )
         effective_correlation_id = correlation_id or self._identifier_generator.correlation_id(
             published_at
         )
