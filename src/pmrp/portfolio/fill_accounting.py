@@ -63,7 +63,7 @@ class _VersionedCashBalance(Protocol):
     def aggregate_version(self) -> int: ...
 
 
-class _CashStore(Protocol):
+class FillCashBalanceStore(Protocol):
     async def get_by_account_currency_record(
         self, *, exchange: str, account_id: AccountId, currency: str
     ) -> _VersionedCashBalance | None: ...
@@ -84,7 +84,7 @@ class FillAccountingUnitOfWork(PortfolioEventUnitOfWork, Protocol):
     def journal_entries(self) -> _JournalStore: ...
 
     @property
-    def cash_balances(self) -> _CashStore: ...
+    def cash_balances(self) -> FillCashBalanceStore: ...
 
 
 @dataclass(frozen=True, slots=True)

@@ -82,9 +82,16 @@ class PaperOrderLifecycle:
             occurred_at: datetime,
             source: EventId,
             reason: str | None = None,
+            evidence: str | None = None,
         ) -> OrderStateTransition:
             transition = _transition(
-                approved.order_id, transitions, status, occurred_at, source, reason=reason
+                approved.order_id,
+                transitions,
+                status,
+                occurred_at,
+                source,
+                reason=reason,
+                reason_text=evidence,
             )
             transitions.append(transition)
             return transition
@@ -184,7 +191,7 @@ class PaperOrderLifecycle:
                     OrderStatus.CANCELLING,
                     OrderStatus.CANCELLED,
                 ):
-                    advance(status, evaluated, cancellation_source, reason)
+                    advance(status, evaluated, cancellation_source, reason, plan.snapshot_hash)
             final_order = projection(filled=filled, notional=notional)
         return PaperOrderOutcome(final_order, plan.snapshot_hash, tuple(transitions), tuple(events))
 
@@ -197,6 +204,7 @@ def _transition(
     source: EventId,
     *,
     reason: str | None,
+    reason_text: str | None,
 ) -> OrderStateTransition:
     version = len(history)
     digest = canonical_sha256(
@@ -210,6 +218,7 @@ def _transition(
         occurred_at=occurred_at,
         source_event_id=source,
         reason_code=reason,
+        reason_text=reason_text,
         aggregate_version_before=version,
         aggregate_version_after=version + 1,
     )

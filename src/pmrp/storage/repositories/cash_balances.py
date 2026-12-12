@@ -90,15 +90,22 @@ class CashBalanceRepository:
     ) -> CashBalanceRecord | None:
         """Return a unique cash balance and its durable aggregate version."""
 
-        exchange = _validate_text(exchange, field_name="exchange", max_length=_EXCHANGE_MAX_LENGTH)
-        account_id = _validate_account_id(account_id)
-        currency = validate_currency(currency)
-        statement = select(CashBalanceRow).where(
-            CashBalanceRow.exchange == exchange,
-            CashBalanceRow.account_id == str(account_id),
-            CashBalanceRow.currency == currency,
+        return await self._one_or_none_record(
+            _account_currency_statement(exchange=exchange, account_id=account_id, currency=currency)
         )
-        return await self._one_or_none_record(statement)
+
+    async def get_by_account_currency_for_update(
+        self, *, exchange: str, account_id: AccountId | str, currency: str
+    ) -> CashBalance | None:
+        """Lock the current paper account balance until the caller finishes its transaction."""
+
+        statement = _account_currency_statement(
+            exchange=exchange, account_id=account_id, currency=currency
+        )
+        record = await self._one_or_none_record(
+            statement.with_for_update().execution_options(populate_existing=True)
+        )
+        return None if record is None else record.balance
 
     async def list_for_account(
         self,
@@ -174,6 +181,17 @@ class CashBalanceRepository:
             raise classify_storage_error(exc) from exc
 
         return int(getattr(result, "rowcount", 0) or 0)
+
+
+def _account_currency_statement(
+    *, exchange: str, account_id: AccountId | str, currency: str
+) -> Select[tuple[CashBalanceRow]]:
+    return select(CashBalanceRow).where(
+        CashBalanceRow.exchange
+        == _validate_text(exchange, field_name="exchange", max_length=_EXCHANGE_MAX_LENGTH),
+        CashBalanceRow.account_id == str(_validate_account_id(account_id)),
+        CashBalanceRow.currency == validate_currency(currency),
+    )
 
 
 def cash_balance_to_row(
