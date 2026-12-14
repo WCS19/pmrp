@@ -228,6 +228,7 @@ def test_an_oversized_price_change_batch_is_refused_before_mapping() -> None:
     [
         ({"exchange_asset_id": ""}, ValueError, "requires exchange identifiers"),
         ({"exchange_market_id": " market-1"}, ValueError, "requires exchange identifiers"),
+        ({"exchange_asset_id": "1" * 257}, ValueError, "requires exchange identifiers"),
         ({"max_clock_skew": timedelta(seconds=61)}, ValueError, "0 to 60 seconds"),
         ({"max_clock_skew": timedelta(seconds=-1)}, ValueError, "0 to 60 seconds"),
         ({"max_clock_skew": 5}, TypeError, "must be a timedelta"),
@@ -258,3 +259,13 @@ def test_a_delta_that_grows_the_book_past_the_supported_depth_is_refused() -> No
     with pytest.raises(AdapterProtocolError) as failure:
         PROJECT.project(deepening, received_at=LATER, prior=first)
     assert failure.value.exchange_error_code == "polymarket_book_depth_exceeded"
+
+
+def test_a_snapshot_cannot_rewind_the_receipt_clock() -> None:
+    # A snapshot is authoritative in exchange time but still cannot arrive before the
+    # book it replaces; without this the archive could replay a stale book over a newer one.
+    first = _first_book(received_at=LATER)
+    with pytest.raises(AdapterProtocolError) as failure:
+        # The exchange stamp moves forward; only the receipt clock rewinds.
+        PROJECT.project(_snapshot(timestamp="2026-07-01T00:00:02Z"), received_at=NOW, prior=first)
+    assert failure.value.exchange_error_code == "polymarket_book_out_of_order"

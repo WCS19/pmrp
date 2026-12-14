@@ -26,6 +26,9 @@ _SCOPE = AdapterEndpointCategory.STREAM
 _MAX_BOOK_LEVELS = 1024
 # One frame can carry a change for every level of every token in the market.
 _MAX_PRICE_CHANGES = 4 * _MAX_BOOK_LEVELS
+# Matches the cap the raw models and the mapper enforce, so a configured identifier
+# cannot pass here and then fail inside the mapper as a bare ValueError.
+_MAX_IDENTIFIER_LENGTH = 256
 _MAX_ALLOWED_CLOCK_SKEW = timedelta(seconds=60)
 _DEFAULT_CLOCK_SKEW = timedelta(seconds=5)
 
@@ -56,7 +59,12 @@ class PolymarketBookProjection:
     def __post_init__(self) -> None:
         for field_name in ("exchange_market_id", "exchange_asset_id"):
             value = getattr(self, field_name)
-            if type(value) is not str or not value or value.strip() != value:
+            if (
+                type(value) is not str
+                or not value
+                or value.strip() != value
+                or len(value) > _MAX_IDENTIFIER_LENGTH
+            ):
                 raise ValueError("Polymarket book projection requires exchange identifiers")
         if type(self.max_clock_skew) is not timedelta:
             raise TypeError("Polymarket book projection clock skew must be a timedelta")
