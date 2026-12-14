@@ -219,6 +219,15 @@ async def test_repository_raises_on_corrupt_stored_approval(field: str, value: o
         await repository.matches_risk_approval(event)
 
 
+async def test_repository_classifies_unserializable_stored_approval() -> None:
+    event = _risk_approval()
+    _, row = canonical_event_to_rows(event)
+    row.payload["invalid_json_number"] = 0.5
+    repository = CanonicalEventRepository(_FakeSession(row=row))  # type: ignore[arg-type]
+    with pytest.raises(InvariantViolationError, match="invalid stored risk approval payload"):
+        await repository.matches_risk_approval(event)
+
+
 def _risk_approval() -> RiskApprovedEvent:
     intent = _intent()
     decision = RiskDecision(

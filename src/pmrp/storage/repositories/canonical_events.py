@@ -65,7 +65,11 @@ class CanonicalEventRepository:
         row = await self._get_by_type(envelope.event_id, event_type=RISK_APPROVED_EVENT_TYPE)
         if row is None:
             return False
-        if canonical_sha256(row.payload) != row.payload_hash:
+        try:
+            payload_hash = canonical_sha256(row.payload)
+        except (TypeError, ValueError):
+            raise InvariantViolationError("invalid stored risk approval payload") from None
+        if payload_hash != row.payload_hash:
             raise InvariantViolationError("stored risk approval does not match its payload hash")
         if canonical_sha256(event) != row.payload_hash:
             return False
