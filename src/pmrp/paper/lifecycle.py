@@ -7,7 +7,7 @@ from datetime import datetime
 from decimal import Decimal, localcontext
 
 from pmrp.events import EventFactory
-from pmrp.paper.execution import PaperFillPlan, validate_paper_fill_plan
+from pmrp.paper.execution import PaperFillPlanner
 from pmrp.portfolio.carrying_cost import ledger_arithmetic_context, reporting_average_from_notional
 from pmrp.schemas.enums import OrderStatus, RiskDecisionStatus, TimeInForce
 from pmrp.schemas.events import (
@@ -18,6 +18,7 @@ from pmrp.schemas.events import (
     RiskApprovedEvent,
 )
 from pmrp.schemas.identifiers import EventId, OrderId
+from pmrp.schemas.market_data import OrderBookSnapshot
 from pmrp.schemas.orders import Order, OrderStateTransition
 from pmrp.schemas.serialization import canonical_sha256
 from pmrp.simulation.errors import SimulationInputError
@@ -42,12 +43,13 @@ class PaperOrderLifecycle:
 
     event_factory: EventFactory
 
-    def project(self, approval: RiskApprovedEvent, plan: PaperFillPlan) -> PaperOrderOutcome:
-        """Bind the candidate to the risk event and create all lifecycle transitions."""
+    def project(
+        self, approval: RiskApprovedEvent, book: OrderBookSnapshot, *, planner: PaperFillPlanner
+    ) -> PaperOrderOutcome:
+        """Build a candidate from source evidence; callers claim the entire outcome once."""
 
         approved = approval.approved_order
         decision = approval.decision
-        evaluated = plan.evaluated_at
         parent = approval.envelope.event_id
         if (
             decision.status is not RiskDecisionStatus.APPROVED
@@ -57,23 +59,13 @@ class PaperOrderLifecycle:
             or approved.approved_at != decision.evaluated_at
             or approval.envelope.occurred_at != decision.evaluated_at
             or approved.approval_expires_at != decision.approval_expires_at
-            or approved.order_id != plan.order_id
-            or canonical_sha256(approved) != plan.approval_hash
-            or evaluated < approved.approved_at
-            or (
-                approved.approval_expires_at is not None
-                and evaluated >= approved.approval_expires_at
-            )
-            or len({fill.fill_id for fill in plan.fills}) != len(plan.fills)
-            or (
-                approved.time_in_force is TimeInForce.FOK and plan.fills and plan.cancelled_quantity
-            )
         ):
             raise SimulationInputError(
                 "paper plan does not match the approved order",
                 reason_code="paper_plan_lineage_invalid",
             )
-        validate_paper_fill_plan(plan)
+        plan = planner.plan(approved, book, claimed_plan=None)
+        evaluated = plan.evaluated_at
         transitions: list[OrderStateTransition] = []
         events: list[PaperOrderFillEvent] = []
 
@@ -148,14 +140,23 @@ class PaperOrderLifecycle:
                 filled += fill.quantity
                 notional += fill.price * fill.quantity
                 complete = filled == approved.quantity
+                digest = canonical_sha256(
+                    {
+                        "schema": "pmrp.paper.fill_event.v1",
+                        "approval_event_id": parent,
+                        "fill_id": fill.fill_id,
+                    }
+                ).removeprefix("sha256:")
                 envelope = self.event_factory.create_envelope(
                     event_type=(
                         ORDER_FILLED_EVENT_TYPE if complete else ORDER_PARTIALLY_FILLED_EVENT_TYPE
                     ),
                     schema_version=1,
+                    event_id=EventId(f"evt_paper_{digest[:32]}"),
                     producer="paper",
                     occurred_at=evaluated,
                     received_at=fill.received_at,
+                    published_at=evaluated,
                     exchange=approved.exchange,
                     account_id=approved.account_id,
                     market_id=approved.market_id,
@@ -208,7 +209,16 @@ def _transition(
 ) -> OrderStateTransition:
     version = len(history)
     digest = canonical_sha256(
-        {"schema": "pmrp.paper.order_transition.v1", "order_id": order_id, "version": version + 1}
+        {
+            "schema": "pmrp.paper.order_transition.v1",
+            "order_id": order_id,
+            "version": version + 1,
+            "status": status.value,
+            "occurred_at": occurred_at,
+            "source_event_id": source,
+            "reason_code": reason,
+            "reason_text": reason_text,
+        }
     ).removeprefix("sha256:")
     return OrderStateTransition(
         transition_id=f"transition_paper_{digest[:32]}",

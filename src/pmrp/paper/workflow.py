@@ -97,8 +97,7 @@ class PaperExecutionWorkflow:
             if existing is not None:
                 return _existing_result(order, existing)
             await self.gate.check(approval)
-            plan = self.planner.plan(order, book, claimed_plan=None)
-            outcome = self.lifecycle.project(approval, plan)
+            outcome = self.lifecycle.project(approval, book, planner=self.planner)
             if not await unit.orders.claim(outcome.order, outcome.transitions):
                 return _existing_result(order, await unit.orders.get(order.order_id))
             if outcome.fill_events:

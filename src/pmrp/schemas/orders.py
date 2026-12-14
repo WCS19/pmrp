@@ -382,6 +382,65 @@ class OrderStateTransition(CanonicalModel):
         return self
 
 
+_ORDER_TRANSITIONS = {
+    OrderStatus.CREATED: (OrderStatus.RISK_PENDING,),
+    OrderStatus.RISK_PENDING: (OrderStatus.APPROVED, OrderStatus.REJECTED),
+    OrderStatus.APPROVED: (OrderStatus.SUBMITTING,),
+    OrderStatus.SUBMITTING: (OrderStatus.SUBMITTED, OrderStatus.FAILED),
+    OrderStatus.SUBMITTED: (OrderStatus.ACCEPTED, OrderStatus.REJECTED, OrderStatus.LOST),
+    OrderStatus.ACCEPTED: (
+        OrderStatus.PARTIALLY_FILLED,
+        OrderStatus.FILLED,
+        OrderStatus.CANCEL_REQUESTED,
+        OrderStatus.EXPIRED,
+    ),
+    OrderStatus.PARTIALLY_FILLED: (
+        OrderStatus.PARTIALLY_FILLED,
+        OrderStatus.FILLED,
+        OrderStatus.CANCEL_REQUESTED,
+        OrderStatus.EXPIRED,
+    ),
+    OrderStatus.CANCEL_REQUESTED: (OrderStatus.CANCELLING,),
+    OrderStatus.CANCELLING: (
+        OrderStatus.CANCELLED,
+        OrderStatus.PARTIALLY_FILLED,
+        OrderStatus.FILLED,
+    ),
+}
+
+
+def validate_initial_order_history(
+    order: Order, transitions: tuple[OrderStateTransition, ...]
+) -> None:
+    """Check the architecture's permitted statuses and a complete version chain."""
+
+    previous: OrderStatus | None = None
+    occurred_at = order.created_at
+    for version, transition in enumerate(transitions):
+        if (
+            transition.order_id != order.order_id
+            or transition.previous_status != previous
+            or transition.occurred_at < occurred_at
+            or transition.aggregate_version_before != version
+            or transition.aggregate_version_after != version + 1
+        ):
+            raise ValueError("order history is not contiguous")
+        allowed = (
+            (OrderStatus.CREATED,) if previous is None else _ORDER_TRANSITIONS.get(previous, ())
+        )
+        if transition.current_status not in allowed:
+            raise ValueError("order history contains an invalid status transition")
+        previous = transition.current_status
+        occurred_at = transition.occurred_at
+    if (
+        not transitions
+        or len(transitions) != order.aggregate_version
+        or previous is not order.status
+        or occurred_at != order.last_updated_at
+    ):
+        raise ValueError("order history does not match the claimed order")
+
+
 class OpenOrderSnapshot(CanonicalModel):
     snapshot_id: str = Field(min_length=1, max_length=128)
     exchange: str = Field(min_length=1, max_length=64)

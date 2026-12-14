@@ -29,6 +29,7 @@ from pmrp.storage.repositories.kill_switches import (
     kill_switch_from_row,
     kill_switch_to_row,
 )
+from pmrp.storage.repositories.orders import OrderRepository
 from pmrp.storage.repositories.outbox import (
     CANONICAL_EVENTS_TOPIC,
     OutboxMessageRepository,
@@ -90,6 +91,7 @@ __all__ = [
     "FillRepository",
     "JournalEntryRepository",
     "KillSwitchRepository",
+    "OrderRepository",
     "OutboxMessageRepository",
     "PnlAttributionRepository",
     "PositionRepository",

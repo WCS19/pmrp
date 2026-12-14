@@ -120,7 +120,9 @@ def test_paper_order_projects_complete_history_and_fill_lineage(
     plan = _planner().plan(order, _book(), claimed_plan=None)
     factory = _event_factory()
     approval = _approved_event(order, factory)
-    outcome = PaperOrderLifecycle(factory).project(approval, plan)
+    lifecycle = PaperOrderLifecycle(factory)
+    outcome = lifecycle.project(approval, _book(), planner=_planner())
+    assert lifecycle.project(approval, _book(), planner=_planner()) == outcome
 
     assert outcome.order.filled_quantity == 3
     assert outcome.order.remaining_quantity == quantity - 3
@@ -141,29 +143,45 @@ def test_paper_order_projects_complete_history_and_fill_lineage(
         assert event.transition.source_event_id == event.envelope.event_id
 
 
-def test_paper_lifecycle_requires_actual_risk_terms_and_balanced_quantities() -> None:
+def test_paper_lifecycle_requires_actual_risk_terms() -> None:
     order = _order()
     factory = _event_factory()
     approval = _approved_event(order, factory)
-    plan = _planner().plan(order, _book(), claimed_plan=None)
     lifecycle = PaperOrderLifecycle(factory)
     wrong_decision = approval.decision.model_copy(update={"approved_quantity": Decimal("3")})
     with pytest.raises(SimulationInputError, match="does not match the approved order"):
-        lifecycle.project(approval.model_copy(update={"decision": wrong_decision}), plan)
-    with pytest.raises(SimulationInputError, match="quantities do not account"):
-        lifecycle.project(approval, replace(plan, cancelled_quantity=Decimal("0")))
+        lifecycle.project(
+            approval.model_copy(update={"decision": wrong_decision}), _book(), planner=_planner()
+        )
     future_event = approval.envelope.model_copy(update={"occurred_at": NOW + timedelta(seconds=1)})
     with pytest.raises(SimulationInputError, match="does not match the approved order"):
-        lifecycle.project(approval.model_copy(update={"envelope": future_event}), plan)
-    with pytest.raises(SimulationInputError, match="does not match the plan evidence"):
-        lifecycle.project(approval, replace(plan, snapshot_hash="sha256:changed"))
+        lifecycle.project(
+            approval.model_copy(update={"envelope": future_event}), _book(), planner=_planner()
+        )
+
+
+def test_paper_lifecycle_uses_all_depth_from_the_original_book() -> None:
+    order = _order(quantity=Decimal(3))
+    factory = _event_factory()
+    approval = _approved_event(order, factory)
+    lifecycle = PaperOrderLifecycle(factory)
+    book = _book()
+    full = lifecycle.project(approval, book, planner=_planner())
+    thinner_book = _book(asks=book.asks[:1])
+    partial = lifecycle.project(approval, thinner_book, planner=_planner())
+    assert full.order.status is OrderStatus.FILLED
+    assert partial.order.status is OrderStatus.CANCELLED
+    assert full.snapshot_hash != partial.snapshot_hash
+    assert full.fill_events[0].envelope.event_id != partial.fill_events[0].envelope.event_id
 
 
 def test_unfilled_fok_publishes_no_fill_and_retains_terminal_history() -> None:
     order = _order(time_in_force=TimeInForce.FOK)
     factory = _event_factory()
     plan = _planner().plan(order, _book(), claimed_plan=None)
-    outcome = PaperOrderLifecycle(factory).project(_approved_event(order, factory), plan)
+    outcome = PaperOrderLifecycle(factory).project(
+        _approved_event(order, factory), _book(), planner=_planner()
+    )
     assert outcome.fill_events == ()
     assert outcome.order.status is OrderStatus.CANCELLED
     assert outcome.order.remaining_quantity == order.quantity
@@ -183,8 +201,9 @@ def test_order_reporting_average_works_when_cumulative_notional_is_wider_than_th
         ),
     )
     factory = _event_factory()
-    plan = _planner().plan(order, book, claimed_plan=None)
-    outcome = PaperOrderLifecycle(factory).project(_approved_event(order, factory), plan)
+    outcome = PaperOrderLifecycle(factory).project(
+        _approved_event(order, factory), book, planner=_planner()
+    )
     assert outcome.order.status is OrderStatus.FILLED
     assert outcome.order.average_fill_price == Decimal("2.5")
 
@@ -291,9 +310,7 @@ async def test_paper_workflow_refuses_stop_signal_and_overdrawn_cash() -> None:
 
 async def test_paper_workflow_does_not_post_when_the_concurrent_claim_loses() -> None:
     workflow, unit, accounting, _, approval = _paper_workflow()
-    existing = workflow.lifecycle.project(
-        approval, workflow.planner.plan(approval.approved_order, _book(), claimed_plan=None)
-    ).order
+    existing = workflow.lifecycle.project(approval, _book(), planner=workflow.planner).order
     unit.orders.get.side_effect = [None, existing]
     unit.orders.claim.return_value = False
     replay = await workflow.execute(approval, _book())
