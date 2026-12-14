@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
@@ -345,7 +344,9 @@ class PolymarketWebSocketConnection:
         if self._record_frame is not None:
             try:
                 await self._record_frame(frame_text)
-            except (Exception, asyncio.CancelledError):
+            except BaseException:
+                # Any failure at all poisons the connection: a frame that was not archived
+                # must never be parsed, acknowledged, or dispatched.
                 self._capture_failed = True
                 raise
         if frame_text in ("PING", "PONG"):

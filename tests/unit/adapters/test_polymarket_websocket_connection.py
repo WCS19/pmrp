@@ -97,6 +97,19 @@ async def test_frame_capture_failure_prevents_use_of_unarchived_data() -> None:
     assert transport.sent_texts == []
 
 
+async def test_capture_failure_outside_exception_still_poisons_the_connection() -> None:
+    async def archive(frame: str) -> None:
+        raise BaseExceptionGroup("archive unavailable", [RuntimeError("write failed")])
+
+    transport = FakePolymarketWebSocketTransport(["PING", "PONG"])
+    connection = PolymarketWebSocketConnection(transport=transport, record_frame=archive)
+    with pytest.raises(BaseExceptionGroup):
+        await connection.receive_next_frame()
+    with pytest.raises(AdapterProtocolError, match="requires a new connection"):
+        await connection.receive_next_frame()
+    assert transport.sent_texts == []
+
+
 async def test_overlapping_read_cannot_consume_a_frame_during_capture() -> None:
     archiving, release = asyncio.Event(), asyncio.Event()
     transport = FakePolymarketWebSocketTransport(["PONG", "PONG"])
