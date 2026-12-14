@@ -11,7 +11,7 @@ from sqlalchemy.sql import ClauseElement
 
 from pmrp.schemas.identifiers import AccountId, ExchangeId, MarketId, StrategyId
 from pmrp.schemas.risk import KillSwitchScope, KillSwitchState
-from pmrp.storage import PersistenceTimeoutError
+from pmrp.storage import InvariantViolationError, PersistenceTimeoutError
 from pmrp.storage.models import KillSwitchRow
 from pmrp.storage.repositories import (
     KillSwitchRepository,
@@ -176,7 +176,7 @@ async def test_repository_release_updates_only_active_unreleased_switch() -> Non
 
 @pytest.mark.parametrize("active", [True, False])
 async def test_paper_gate_locks_then_checks_only_applicable_scopes(active: bool) -> None:
-    session = _FakeSession(results=(None, active))
+    session = _FakeSession(results=("read committed", None, active))
     repository = KillSwitchRepository(session)  # type: ignore[arg-type]
     clear = await repository.lock_paper_execution_clear(
         account_id=AccountId("acct_paper"),
@@ -185,8 +185,9 @@ async def test_paper_gate_locks_then_checks_only_applicable_scopes(active: bool)
         strategy_id=StrategyId("strat_paper"),
     )
     assert clear is not active
-    assert "pg_advisory_xact_lock_shared(" in _compile(session.statements[0])
-    sql = _compile(session.statements[1])
+    assert "current_setting('transaction_isolation')" in _compile(session.statements[0])
+    assert "pg_advisory_xact_lock_shared(" in _compile(session.statements[1])
+    sql = _compile(session.statements[2])
     assert "SELECT EXISTS" in sql
     assert "kill_switches.active IS true" in sql
     assert "kill_switches.scope = 'global'" in sql
@@ -197,6 +198,19 @@ async def test_paper_gate_locks_then_checks_only_applicable_scopes(active: bool)
         ("strategy", "strat_paper"),
     ):
         assert f"('{scope}', '{key}')" in sql
+
+
+async def test_paper_gate_rejects_repeatable_read_before_checking_the_switches() -> None:
+    session = _FakeSession(results=("repeatable read",))
+    repository = KillSwitchRepository(session)  # type: ignore[arg-type]
+    with pytest.raises(InvariantViolationError, match="requires READ COMMITTED"):
+        await repository.lock_paper_execution_clear(
+            account_id=AccountId("acct_paper"),
+            exchange_id=ExchangeId("xchg_kalshi"),
+            market_id=MarketId("mkt_paper"),
+            strategy_id=StrategyId("strat_paper"),
+        )
+    assert len(session.statements) == 1
 
 
 @pytest.mark.asyncio
@@ -317,6 +331,11 @@ class _FakeSession:
         if isinstance(value, _FakeUpdateResult):
             return value
         return _FakeResult(value)
+
+    async def scalar(self, statement: ClauseElement) -> object:
+        result = await self.execute(statement)
+        assert isinstance(result, _FakeResult)
+        return result.scalar_one()
 
 
 class _FakeResult:

@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from pmrp.schemas.identifiers import AccountId, ExchangeId, MarketId, StrategyId
 from pmrp.schemas.risk import KillSwitchScope, KillSwitchState
 from pmrp.schemas.time import parse_utc_datetime
-from pmrp.storage.errors import classify_storage_error
+from pmrp.storage.errors import InvariantViolationError, classify_storage_error
 from pmrp.storage.models import KillSwitchRow
 
 _KILL_SWITCH_ID_MAX_LENGTH = 128
@@ -106,6 +106,13 @@ class KillSwitchRepository:
             .exists()
         )
         try:
+            isolation = await self._session.scalar(
+                select(func.current_setting("transaction_isolation"))
+            )
+            if isolation != "read committed":
+                raise InvariantViolationError(
+                    "paper kill-switch authorization requires READ COMMITTED"
+                )
             # Use a separate statement so READ COMMITTED sees the last writer after waiting.
             await self._session.execute(
                 select(func.pg_advisory_xact_lock_shared(*_KILL_SWITCH_LOCK))

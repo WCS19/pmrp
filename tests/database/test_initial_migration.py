@@ -6377,6 +6377,8 @@ async def _assert_paper_kill_switch_activation_is_ordered() -> None:
 
     async def evaluate_after_activation() -> bool:
         async with sessions() as session:
+            await session.execute(text("SET LOCAL lock_timeout = '10s'"))
+            await session.execute(text("SET LOCAL statement_timeout = '15s'"))
             pid = await session.scalar(text("SELECT pg_backend_pid()"))
             assert isinstance(pid, int)
             reader_pid.set_result(pid)
@@ -6385,6 +6387,13 @@ async def _assert_paper_kill_switch_activation_is_ordered() -> None:
             )
 
     try:
+        async with sessions() as session:
+            await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+            with pytest.raises(InvariantViolationError, match="requires READ COMMITTED"):
+                await KillSwitchRepository(session).lock_paper_execution_clear(
+                    account_id=account, exchange_id=exchange, market_id=market, strategy_id=strategy
+                )
+
         async with asyncio.TaskGroup() as tasks, sessions() as writer:
             writer_pid = await writer.scalar(text("SELECT pg_backend_pid()"))
             assert isinstance(writer_pid, int)
