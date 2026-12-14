@@ -57,6 +57,17 @@ def test_paper_signal_creates_one_stable_ioc_intent_for_centralized_risk() -> No
     assert other.idempotency_key != intent.idempotency_key
 
 
+def test_changed_terms_do_not_reuse_the_original_intent_identity() -> None:
+    policy = _policy()
+    signal, source = _events()
+    original = policy.build(signal, source)
+    resized = replace(policy, quantity=Decimal("3")).build(signal, source)
+    assert original is not None
+    assert resized is not None
+    assert resized.intent_id != original.intent_id
+    assert resized.idempotency_key != original.idempotency_key
+
+
 @pytest.mark.parametrize(
     "change",
     [

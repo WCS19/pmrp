@@ -92,28 +92,33 @@ class PaperBuyIntentPolicy:
 
         price = book.asks[0].price
         require_ledger_amount(price, "paper intent limit price")
+        terms = {
+            "strategy_id": signal.strategy_id,
+            "market_id": signal.market_id,
+            "contract_id": self.contract_id,
+            "outcome_id": self.outcome_id,
+            "side": Side.BUY,
+            "quantity": self.quantity,
+            "limit_price": price,
+            "order_type": OrderType.LIMIT,
+            "time_in_force": TimeInForce.IOC,
+            "created_at": signal.valid_from,
+            "expires_at": signal.valid_until,
+            "signal_ids": (signal.signal_id,),
+            "correlation_id": signal.correlation_id,
+        }
         digest = canonical_sha256(
             {
                 "schema": "pmrp.paper.intent.v1",
                 "session": self.session_key,
-                "strategy_id": self.strategy_id,
-                "signal_id": signal.signal_id,
+                "book_event_id": source.envelope.event_id,
+                "terms": terms,
             }
         ).removeprefix("sha256:")
-        return OrderIntent(
-            intent_id=IntentId(f"intent_paper_{digest[:32]}"),
-            strategy_id=signal.strategy_id,
-            market_id=signal.market_id,
-            contract_id=self.contract_id,
-            outcome_id=self.outcome_id,
-            side=Side.BUY,
-            quantity=self.quantity,
-            limit_price=price,
-            order_type=OrderType.LIMIT,
-            time_in_force=TimeInForce.IOC,
-            created_at=signal.valid_from,
-            expires_at=signal.valid_until,
-            signal_ids=(signal.signal_id,),
-            correlation_id=signal.correlation_id,
-            idempotency_key=f"paper:{digest}",
+        return OrderIntent.model_validate(
+            {
+                **terms,
+                "intent_id": IntentId(f"intent_paper_{digest[:32]}"),
+                "idempotency_key": f"paper:{digest}",
+            }
         )
