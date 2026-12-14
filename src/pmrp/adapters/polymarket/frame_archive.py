@@ -5,6 +5,7 @@ from __future__ import annotations
 from base64 import b64encode
 from collections.abc import Awaitable, Callable
 from hashlib import sha256
+from uuid import uuid4
 
 from pmrp.adapters.base.responses import RawExchangeEvent
 from pmrp.adapters.polymarket.websocket import POLYMARKET_MARKET_WEBSOCKET_PATH
@@ -28,6 +29,7 @@ class PolymarketPublicFrameArchive:
         self._connection_id = connection_id
         self._environment = environment
         self._append = append
+        self._instance_id = uuid4().hex
         self._ordinal = 0
 
     async def record(self, frame: str) -> None:
@@ -37,6 +39,7 @@ class PolymarketPublicFrameArchive:
         digest = canonical_sha256(
             {
                 "connection_id": self._connection_id,
+                "instance_id": self._instance_id,
                 "received_at": received_at,
                 "ordinal": self._ordinal,
             }

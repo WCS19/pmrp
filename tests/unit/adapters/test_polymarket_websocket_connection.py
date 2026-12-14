@@ -57,6 +57,11 @@ async def test_public_archive_preserves_zero_byte_frames_and_duplicate_observati
         assert record.payload_hash == f"sha256:{sha256(payload).hexdigest()}"
         assert record.received_at == clock.now()
         assert record.exchange == "polymarket"
+    reconnect = PolymarketPublicFrameArchive(
+        clock=clock, connection_id="feed-test", environment=Environment.TEST, append=append
+    )
+    await reconnect.record("")
+    assert records[0].raw_record_id != records[-1].raw_record_id
 
 
 async def test_frame_capture_preserves_exact_text_before_normalization() -> None:
@@ -81,10 +86,13 @@ async def test_frame_capture_failure_prevents_use_of_unarchived_data() -> None:
     async def archive(frame: str) -> None:
         raise RuntimeError("archive unavailable")
 
-    transport = FakePolymarketWebSocketTransport(["PING"])
+    transport = FakePolymarketWebSocketTransport(["PING", "PONG"])
     connection = PolymarketWebSocketConnection(transport=transport, record_frame=archive)
     with pytest.raises(RuntimeError, match="archive unavailable"):
         await connection.receive_next_frame()
+    with pytest.raises(AdapterProtocolError, match="requires a new connection"):
+        await connection.receive_next_frame()
+    assert len(transport.received_timeouts) == 1
     assert transport.sent_texts == []
 
 

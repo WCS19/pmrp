@@ -6,10 +6,10 @@ import asyncio
 import os
 from collections.abc import Iterable, Mapping
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from alembic import command
@@ -18,12 +18,15 @@ from sqlalchemy import bindparam, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from pmrp.adapters import AdapterProtocolError
+from pmrp.adapters.polymarket.websocket import PolymarketWebSocketSubscriptionPlan
 from pmrp.clock import FrozenClock, ReplayClock
 from pmrp.events import (
     DeterministicEventIdentifierGenerator,
     EventFactory,
     default_event_type_registry,
 )
+from pmrp.market_data.polymarket import subscribe_recorded_polymarket
 from pmrp.paper.accounts import PaperAccountBootstrap, PaperAccountSeed
 from pmrp.paper.authorization import PaperExecutionScope, PaperRiskGate
 from pmrp.paper.execution import PaperFillPlanner
@@ -55,6 +58,7 @@ from pmrp.risk import (
     RiskReconciliationHealthState,
 )
 from pmrp.schemas.enums import (
+    Environment,
     ExchangeName,
     LiquidityRole,
     OrderStatus,
@@ -104,6 +108,7 @@ from pmrp.storage.errors import (
     StorageError,
 )
 from pmrp.storage.models import ExchangeAccountRow, FillRow
+from pmrp.storage.raw_partitions import provision_raw_exchange_month
 from pmrp.storage.repositories import (
     CanonicalEventContract,
     CashBalanceRepository,
@@ -118,6 +123,7 @@ from pmrp.storage.repositories import (
     PositionRepository,
     ReconciliationResultRepository,
 )
+from pmrp.storage.repositories.raw_exchange import RawExchangeArchive
 
 pytestmark = [pytest.mark.database, pytest.mark.integration]
 
@@ -184,6 +190,7 @@ def test_migrations_upgrade_downgrade_and_reupgrade_empty_database() -> None:
         b"\x01\x02",
     )
     asyncio.run(_assert_raw_exchange_record_payload_constraint())
+    asyncio.run(_assert_public_market_archive_round_trips())
     assert asyncio.run(_canonical_event_state()) == (
         True,
         ("event_id",),
@@ -1141,6 +1148,37 @@ async def _raw_exchange_record_state() -> tuple[
                 str(text_record[1]),
                 bytes(binary_payload),
             )
+    finally:
+        await engine.dispose()
+
+
+async def _assert_public_market_archive_round_trips() -> None:
+    engine = create_database_engine(database_config_from_environment(os.environ, fallback_url=None))
+    clock = FrozenClock(datetime(2026, 9, 1, tzinfo=UTC))
+    try:
+        async with engine.begin() as connection:
+            await provision_raw_exchange_month(connection, month=date(2026, 9, 1))
+            await provision_raw_exchange_month(connection, month=date(2026, 9, 1))
+        transport = AsyncMock()
+        transport.receive_text.return_value = "  {"
+        recorded_feed = await subscribe_recorded_polymarket(
+            transport=transport,
+            plan=PolymarketWebSocketSubscriptionPlan(token_ids=("101",)),
+            clock=clock,
+            connection_id="archive_roundtrip",
+            environment=Environment.TEST,
+            archive=RawExchangeArchive(create_session_factory(engine)),
+        )
+        with pytest.raises(AdapterProtocolError, match="valid JSON"):
+            await recorded_feed.receive_next_frame()
+        async with engine.connect() as connection:
+            payload = await connection.scalar(
+                text(
+                    "SELECT payload_bytes FROM pmrp_raw.exchange_records WHERE connection_id = :id"
+                ),
+                {"id": "archive_roundtrip"},
+            )
+            assert payload == b"  {"
     finally:
         await engine.dispose()
 
