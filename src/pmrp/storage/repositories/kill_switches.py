@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Select, Update, select, update
+from sqlalchemy import Select, Update, func, or_, select, tuple_, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from pmrp.schemas.identifiers import AccountId, ExchangeId, MarketId, StrategyId
 from pmrp.schemas.risk import KillSwitchScope, KillSwitchState
 from pmrp.schemas.time import parse_utc_datetime
-from pmrp.storage.errors import classify_storage_error
+from pmrp.storage.errors import InvariantViolationError, classify_storage_error
 from pmrp.storage.models import KillSwitchRow
 
 _KILL_SWITCH_ID_MAX_LENGTH = 128
@@ -19,6 +20,8 @@ _AUDIT_REASON_MAX_LENGTH = 1024
 _SCOPE_ID_MAX_LENGTH = 256
 _DEFAULT_ACTIVE_LIMIT = 100
 _MAX_ACTIVE_LIMIT = 1_000
+# PostgreSQL's two-int advisory namespace: PMRP, kill switches.
+_KILL_SWITCH_LOCK = (0x504D5250, 0x4B494C4C)
 
 
 class KillSwitchRepository:
@@ -32,6 +35,7 @@ class KillSwitchRepository:
 
         row = kill_switch_to_row(kill_switch)
         try:
+            await self._session.execute(select(func.pg_advisory_xact_lock(*_KILL_SWITCH_LOCK)))
             self._session.add(row)
             await self._session.flush()
         except SQLAlchemyError as exc:
@@ -66,6 +70,57 @@ class KillSwitchRepository:
             scope_id = _validate_scope_id(scope_id)
             statement = statement.where(KillSwitchRow.scope_id == scope_id)
         return await self._many(statement)
+
+    async def lock_paper_execution_clear(
+        self,
+        *,
+        account_id: AccountId,
+        exchange_id: ExchangeId,
+        market_id: MarketId,
+        strategy_id: StrategyId,
+    ) -> bool:
+        """Read matching scopes and keep that decision stable until the transaction ends."""
+
+        if not (
+            isinstance(account_id, AccountId)
+            and isinstance(exchange_id, ExchangeId)
+            and isinstance(market_id, MarketId)
+            and isinstance(strategy_id, StrategyId)
+        ):
+            raise TypeError("paper kill-switch lookup requires canonical scope identifiers")
+        scoped_ids = (
+            (KillSwitchScope.ACCOUNT.value, str(account_id)),
+            (KillSwitchScope.EXCHANGE.value, str(exchange_id)),
+            (KillSwitchScope.MARKET.value, str(market_id)),
+            (KillSwitchScope.STRATEGY.value, str(strategy_id)),
+        )
+        active = (
+            select(KillSwitchRow.kill_switch_id)
+            .where(
+                KillSwitchRow.active.is_(True),
+                or_(
+                    KillSwitchRow.scope == KillSwitchScope.GLOBAL.value,
+                    tuple_(KillSwitchRow.scope, KillSwitchRow.scope_id).in_(scoped_ids),
+                ),
+            )
+            .exists()
+        )
+        try:
+            isolation = await self._session.scalar(
+                select(func.current_setting("transaction_isolation"))
+            )
+            if isolation != "read committed":
+                raise InvariantViolationError(
+                    "paper kill-switch authorization requires READ COMMITTED"
+                )
+            # Use a separate statement so READ COMMITTED sees the last writer after waiting.
+            await self._session.execute(
+                select(func.pg_advisory_xact_lock_shared(*_KILL_SWITCH_LOCK))
+            )
+            result = await self._session.execute(select(active))
+        except SQLAlchemyError as exc:
+            raise classify_storage_error(exc) from None
+        return result.scalar_one() is False
 
     async def release(
         self,
@@ -126,6 +181,7 @@ class KillSwitchRepository:
 
     async def _execute_update(self, statement: Update) -> int:
         try:
+            await self._session.execute(select(func.pg_advisory_xact_lock(*_KILL_SWITCH_LOCK)))
             result = await self._session.execute(statement)
             await self._session.flush()
         except SQLAlchemyError as exc:

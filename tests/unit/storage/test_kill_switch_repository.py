@@ -9,8 +9,9 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.sql import ClauseElement
 
+from pmrp.schemas.identifiers import AccountId, ExchangeId, MarketId, StrategyId
 from pmrp.schemas.risk import KillSwitchScope, KillSwitchState
-from pmrp.storage import PersistenceTimeoutError
+from pmrp.storage import InvariantViolationError, PersistenceTimeoutError
 from pmrp.storage.models import KillSwitchRow
 from pmrp.storage.repositories import (
     KillSwitchRepository,
@@ -67,6 +68,7 @@ async def test_repository_add_inserts_row_and_flushes_without_commit() -> None:
     assert len(session.added) == 1
     assert isinstance(session.added[0], KillSwitchRow)
     assert session.added[0].kill_switch_id == "kill_01k00000000000000000000000"
+    assert "pg_advisory_xact_lock(" in _compile(session.statements[0])
     assert session.flushed == 1
     assert session.committed == 0
 
@@ -145,7 +147,7 @@ async def test_repository_list_active_rejects_invalid_inputs_before_querying() -
 
 @pytest.mark.asyncio
 async def test_repository_release_updates_only_active_unreleased_switch() -> None:
-    session = _FakeSession(results=(_FakeUpdateResult(rowcount=1),))
+    session = _FakeSession(results=(None, _FakeUpdateResult(rowcount=1)))
     repository = KillSwitchRepository(session)  # type: ignore[arg-type]
 
     row_count = await repository.release(
@@ -158,7 +160,8 @@ async def test_repository_release_updates_only_active_unreleased_switch() -> Non
     assert row_count == 1
     assert session.flushed == 1
     assert session.committed == 0
-    sql = _compile(session.statements[0])
+    assert "pg_advisory_xact_lock(" in _compile(session.statements[0])
+    sql = _compile(session.statements[1])
     assert "UPDATE pmrp_risk.kill_switches" in sql
     assert "active=false" in sql
     assert "released_at='2026-09-22 12:05:00+00:00'" in sql
@@ -169,6 +172,45 @@ async def test_repository_release_updates_only_active_unreleased_switch() -> Non
     assert "kill_switches.kill_switch_id = 'kill_01k00000000000000000000000'" in sql
     assert "kill_switches.active IS true" in sql
     assert "kill_switches.released_at IS NULL" in sql
+
+
+@pytest.mark.parametrize("active", [True, False])
+async def test_paper_gate_locks_then_checks_only_applicable_scopes(active: bool) -> None:
+    session = _FakeSession(results=("read committed", None, active))
+    repository = KillSwitchRepository(session)  # type: ignore[arg-type]
+    clear = await repository.lock_paper_execution_clear(
+        account_id=AccountId("acct_paper"),
+        exchange_id=ExchangeId("xchg_kalshi"),
+        market_id=MarketId("mkt_paper"),
+        strategy_id=StrategyId("strat_paper"),
+    )
+    assert clear is not active
+    assert "current_setting('transaction_isolation')" in _compile(session.statements[0])
+    assert "pg_advisory_xact_lock_shared(" in _compile(session.statements[1])
+    sql = _compile(session.statements[2])
+    assert "SELECT EXISTS" in sql
+    assert "kill_switches.active IS true" in sql
+    assert "kill_switches.scope = 'global'" in sql
+    for scope, key in (
+        ("account", "acct_paper"),
+        ("exchange", "xchg_kalshi"),
+        ("market", "mkt_paper"),
+        ("strategy", "strat_paper"),
+    ):
+        assert f"('{scope}', '{key}')" in sql
+
+
+async def test_paper_gate_rejects_repeatable_read_before_checking_the_switches() -> None:
+    session = _FakeSession(results=("repeatable read",))
+    repository = KillSwitchRepository(session)  # type: ignore[arg-type]
+    with pytest.raises(InvariantViolationError, match="requires READ COMMITTED"):
+        await repository.lock_paper_execution_clear(
+            account_id=AccountId("acct_paper"),
+            exchange_id=ExchangeId("xchg_kalshi"),
+            market_id=MarketId("mkt_paper"),
+            strategy_id=StrategyId("strat_paper"),
+        )
+    assert len(session.statements) == 1
 
 
 @pytest.mark.asyncio
@@ -290,6 +332,11 @@ class _FakeSession:
             return value
         return _FakeResult(value)
 
+    async def scalar(self, statement: ClauseElement) -> object:
+        result = await self.execute(statement)
+        assert isinstance(result, _FakeResult)
+        return result.scalar_one()
+
 
 class _FakeResult:
     def __init__(self, value: object) -> None:
@@ -299,6 +346,9 @@ class _FakeResult:
         if self._value is None:
             return None
         return self._value  # type: ignore[return-value]
+
+    def scalar_one(self) -> object:
+        return self._value
 
     def scalars(self) -> _FakeResult:
         return self

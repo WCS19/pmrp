@@ -61,7 +61,15 @@ from pmrp.schemas.enums import (
     TimeInForce,
 )
 from pmrp.schemas.events import RISK_APPROVED_EVENT_TYPE, RiskApprovedEvent
-from pmrp.schemas.identifiers import AccountId, ContractId, EventId, FillId
+from pmrp.schemas.identifiers import (
+    AccountId,
+    ContractId,
+    EventId,
+    ExchangeId,
+    FillId,
+    MarketId,
+    StrategyId,
+)
 from pmrp.schemas.market_data import OrderBookLevel, OrderBookSnapshot
 from pmrp.schemas.numeric import Money
 from pmrp.schemas.orders import ApprovedOrder, Fill, Order, OrderIntent, OrderStateTransition
@@ -77,7 +85,7 @@ from pmrp.schemas.portfolio import (
     Settlement,
     SettlementStatus,
 )
-from pmrp.schemas.risk import RiskDecision, RiskRuleResult
+from pmrp.schemas.risk import KillSwitchScope, KillSwitchState, RiskDecision, RiskRuleResult
 from pmrp.simulation.fee_models import FeeRule, FeeTableModel
 from pmrp.storage import (
     SqlAlchemyPortfolioUnitOfWork,
@@ -99,6 +107,7 @@ from pmrp.storage.repositories import (
     FillRecord,
     FillRepository,
     JournalEntryRepository,
+    KillSwitchRepository,
     OrderRepository,
     OutboxMessageRepository,
     PnlAttributionRepository,
@@ -508,6 +517,7 @@ def test_migrations_upgrade_downgrade_and_reupgrade_empty_database() -> None:
         "sha256:risk-input-snapshot",
     )
     asyncio.run(_assert_risk_input_snapshot_constraints())
+    asyncio.run(_assert_paper_kill_switch_activation_is_ordered())
     assert asyncio.run(_kill_switch_reservations_state()) == (
         True,
         ("kill_switch_id",),
@@ -6343,6 +6353,95 @@ async def _assert_risk_input_snapshot_constraints() -> None:
                 "payload_hash": f"sha256:{snapshot_id}",
             },
         )
+
+
+async def _assert_paper_kill_switch_activation_is_ordered() -> None:
+    engine = create_database_engine(database_config_from_environment(os.environ, fallback_url=None))
+    sessions = create_session_factory(engine)
+    now = datetime(2026, 7, 29, 13, tzinfo=UTC)
+    account = AccountId("acct_atomic_paper_control")
+    exchange = ExchangeId("xchg_kalshi")
+    market = MarketId("mkt_atomic_paper_control")
+    strategy = StrategyId("strat_atomic_paper_control")
+    switch = KillSwitchState(
+        kill_switch_id="kill_atomic_paper_control",
+        scope=KillSwitchScope.STRATEGY,
+        scope_id=str(strategy),
+        active=True,
+        activated_at=now,
+        activated_by="test_operator",
+        activation_reason="paper control test",
+        version=0,
+    )
+    reader_pid: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+
+    async def evaluate_after_activation() -> bool:
+        async with sessions() as session:
+            await session.execute(text("SET LOCAL lock_timeout = '10s'"))
+            await session.execute(text("SET LOCAL statement_timeout = '15s'"))
+            pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            assert isinstance(pid, int)
+            reader_pid.set_result(pid)
+            return await KillSwitchRepository(session).lock_paper_execution_clear(
+                account_id=account, exchange_id=exchange, market_id=market, strategy_id=strategy
+            )
+
+    try:
+        async with sessions() as session:
+            await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+            with pytest.raises(InvariantViolationError, match="requires READ COMMITTED"):
+                await KillSwitchRepository(session).lock_paper_execution_clear(
+                    account_id=account, exchange_id=exchange, market_id=market, strategy_id=strategy
+                )
+
+        async with asyncio.TaskGroup() as tasks, sessions() as writer:
+            writer_pid = await writer.scalar(text("SELECT pg_backend_pid()"))
+            assert isinstance(writer_pid, int)
+            await KillSwitchRepository(writer).add(switch)
+            evaluation = tasks.create_task(evaluate_after_activation())
+            pid = await asyncio.wait_for(reader_pid, timeout=5)
+            async with engine.connect() as observer, asyncio.timeout(5):
+                for _ in range(500):
+                    blocked = await observer.scalar(
+                        text(
+                            "SELECT CAST(:writer AS integer) = "
+                            "ANY(pg_blocking_pids(CAST(:reader AS integer)))"
+                        ),
+                        {"writer": writer_pid, "reader": pid},
+                    )
+                    if blocked:
+                        break
+                    await asyncio.sleep(0.01)
+                else:
+                    pytest.fail("paper authorization did not wait for kill-switch activation")
+            await writer.commit()
+        assert not evaluation.result()
+
+        async with sessions() as session:
+            assert await KillSwitchRepository(session).lock_paper_execution_clear(
+                account_id=account,
+                exchange_id=exchange,
+                market_id=market,
+                strategy_id=StrategyId("strat_unrelated_paper_control"),
+            )
+
+        async with sessions.begin() as session:
+            assert (
+                await KillSwitchRepository(session).release(
+                    switch.kill_switch_id,
+                    released_at=now + timedelta(seconds=1),
+                    released_by="test_operator",
+                    release_reason="finish paper control test",
+                )
+                == 1
+            )
+
+        async with sessions() as session:
+            assert await KillSwitchRepository(session).lock_paper_execution_clear(
+                account_id=account, exchange_id=exchange, market_id=market, strategy_id=strategy
+            )
+    finally:
+        await engine.dispose()
 
 
 async def _kill_switch_reservations_state() -> tuple[
