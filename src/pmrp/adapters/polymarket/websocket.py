@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from enum import StrEnum
 from json import JSONDecodeError
@@ -244,11 +244,15 @@ class PolymarketWebSocketConnection:
         *,
         transport: PolymarketWebSocketTransport,
         operation_timeout_seconds: int = POLYMARKET_DEFAULT_WEBSOCKET_TIMEOUT_SECONDS,
+        record_frame: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self._transport = transport
+        self._record_frame = record_frame
         self._operation_timeout_seconds = _validate_timeout_seconds(operation_timeout_seconds)
         self._subscription: PolymarketWebSocketSubscriptionState | None = None
         self._closed = False
+        self._capture_failed = False
+        self._receiving = False
 
     @property
     def operation_timeout_seconds(self) -> int:
@@ -315,9 +319,36 @@ class PolymarketWebSocketConnection:
         )
 
     async def receive_next_frame(self) -> PolymarketWebSocketParsedFrame:
+        if self._receiving:
+            raise AdapterProtocolError(
+                "Polymarket WebSocket does not allow overlapping reads",
+                exchange="polymarket",
+                endpoint_category=AdapterEndpointCategory.STREAM,
+            )
+        if self._closed or self._capture_failed:
+            raise AdapterProtocolError(
+                "Polymarket WebSocket requires a new connection after close or capture failure",
+                exchange="polymarket",
+                endpoint_category=AdapterEndpointCategory.STREAM,
+            )
+        self._receiving = True
+        try:
+            return await self._receive_frame()
+        finally:
+            self._receiving = False
+
+    async def _receive_frame(self) -> PolymarketWebSocketParsedFrame:
         frame_text = await self._transport.receive_text(
             timeout_seconds=self._operation_timeout_seconds
         )
+        if self._record_frame is not None:
+            try:
+                await self._record_frame(frame_text)
+            except BaseException:
+                # Any failure at all poisons the connection: a frame that was not archived
+                # must never be parsed, acknowledged, or dispatched.
+                self._capture_failed = True
+                raise
         if frame_text in ("PING", "PONG"):
             heartbeat = PolymarketWebSocketHeartbeat.from_text(frame_text)
             response_text = heartbeat.response_text()
