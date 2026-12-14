@@ -47,7 +47,7 @@ class RawExchangeEvent(CanonicalModel):
     compression: str | None = Field(default=None, min_length=1, max_length=_CONTENT_TYPE_MAX_LENGTH)
 
     payload_text: str | None = Field(default=None, min_length=1)
-    payload_bytes_b64: str | None = Field(default=None, min_length=1)
+    payload_bytes_b64: str | None = None
     payload_hash: str = Field(min_length=1, max_length=_PAYLOAD_HASH_MAX_LENGTH)
 
     parser_version: str | None = Field(
@@ -67,13 +67,20 @@ class RawExchangeEvent(CanonicalModel):
         "content_type",
         "compression",
         "payload_text",
-        "payload_bytes_b64",
         "payload_hash",
         "parser_version",
     )
     @classmethod
     def validate_text_fields(cls, value: str | None) -> str | None:
         return _validate_optional_text(value, field_name="raw exchange event text field")
+
+    @field_validator("payload_bytes_b64")
+    @classmethod
+    def validate_payload_bytes_text(cls, value: str | None) -> str | None:
+        # Empty base64 represents a zero-byte exchange frame, not a missing payload.
+        return (
+            value if value == "" else _validate_optional_text(value, field_name="raw payload bytes")
+        )
 
     @field_validator("transport_metadata")
     @classmethod

@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+from base64 import b64decode
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 
 import pytest
 from pydantic import ValidationError
 
 from pmrp.adapters import AdapterProtocolError
+from pmrp.adapters.base.responses import RawExchangeEvent
 from pmrp.adapters.polymarket import (
     POLYMARKET_MARKET_HEARTBEAT_INTERVAL_SECONDS,
     POLYMARKET_MARKET_WEBSOCKET_URL,
@@ -25,9 +28,64 @@ from pmrp.adapters.polymarket import (
     check_polymarket_websocket_sequence,
     is_polymarket_heartbeat_stale,
 )
+from pmrp.adapters.polymarket.frame_archive import PolymarketPublicFrameArchive
+from pmrp.clock import FrozenClock
+from pmrp.schemas.enums import Environment
 from pmrp.schemas.serialization import canonical_json, canonical_sha256
 
 pytestmark = pytest.mark.unit
+
+
+async def test_public_archive_preserves_zero_byte_frames_and_duplicate_observations() -> None:
+    clock = FrozenClock(datetime(2026, 10, 20, tzinfo=UTC))
+    records: list[RawExchangeEvent] = []
+
+    async def append(record: RawExchangeEvent) -> None:
+        records.append(record)
+
+    archive = PolymarketPublicFrameArchive(
+        clock=clock, connection_id="feed-test", environment=Environment.TEST, append=append
+    )
+    frames = ("", " { } ", " { } ")
+    for frame in frames:
+        await archive.record(frame)
+    assert len({record.raw_record_id for record in records}) == len(frames)
+    for record, frame in zip(records, frames, strict=True):
+        payload = frame.encode("utf-8")
+        assert record.payload_bytes_b64 is not None
+        assert b64decode(record.payload_bytes_b64, validate=True) == payload
+        assert record.payload_hash == f"sha256:{sha256(payload).hexdigest()}"
+        assert record.received_at == clock.now()
+        assert record.exchange == "polymarket"
+
+
+async def test_frame_capture_preserves_exact_text_before_normalization() -> None:
+    raw = "  " + _frame(_book_frame()) + "\n"
+    malformed = " {"
+    recorded: list[str] = []
+
+    async def archive(frame: str) -> None:
+        recorded.append(frame)
+
+    connection = PolymarketWebSocketConnection(
+        transport=FakePolymarketWebSocketTransport([raw, malformed]),
+        record_frame=archive,
+    )
+    assert isinstance(await connection.receive_next_frame(), PolymarketRawOrderBookSnapshot)
+    with pytest.raises(AdapterProtocolError, match="valid JSON"):
+        await connection.receive_next_frame()
+    assert recorded == [raw, malformed]
+
+
+async def test_frame_capture_failure_prevents_use_of_unarchived_data() -> None:
+    async def archive(frame: str) -> None:
+        raise RuntimeError("archive unavailable")
+
+    transport = FakePolymarketWebSocketTransport(["PING"])
+    connection = PolymarketWebSocketConnection(transport=transport, record_frame=archive)
+    with pytest.raises(RuntimeError, match="archive unavailable"):
+        await connection.receive_next_frame()
+    assert transport.sent_texts == []
 
 
 class FakePolymarketWebSocketTransport:

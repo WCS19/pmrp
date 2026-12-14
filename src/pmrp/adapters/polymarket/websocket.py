@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from enum import StrEnum
 from json import JSONDecodeError
@@ -244,8 +244,10 @@ class PolymarketWebSocketConnection:
         *,
         transport: PolymarketWebSocketTransport,
         operation_timeout_seconds: int = POLYMARKET_DEFAULT_WEBSOCKET_TIMEOUT_SECONDS,
+        record_frame: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self._transport = transport
+        self._record_frame = record_frame
         self._operation_timeout_seconds = _validate_timeout_seconds(operation_timeout_seconds)
         self._subscription: PolymarketWebSocketSubscriptionState | None = None
         self._closed = False
@@ -318,6 +320,8 @@ class PolymarketWebSocketConnection:
         frame_text = await self._transport.receive_text(
             timeout_seconds=self._operation_timeout_seconds
         )
+        if self._record_frame is not None:
+            await self._record_frame(frame_text)
         if frame_text in ("PING", "PONG"):
             heartbeat = PolymarketWebSocketHeartbeat.from_text(frame_text)
             response_text = heartbeat.response_text()
