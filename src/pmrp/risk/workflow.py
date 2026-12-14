@@ -15,7 +15,7 @@ from pmrp.risk.service import (
     RiskEvaluationResult,
     RiskEvaluationUnitOfWork,
 )
-from pmrp.schemas.events import RiskCheckRequestedEvent
+from pmrp.schemas.events import OrderBookSnapshotEvent, RiskCheckRequestedEvent
 from pmrp.schemas.orders import OrderIntent
 from pmrp.schemas.risk import RiskInputSnapshot
 
@@ -107,12 +107,14 @@ class RiskEvaluationEventWorkflow:
         *,
         approved_order_request: RiskApprovedOrderRequest | None = None,
         reservation_request: RiskCapitalReservationRequest | None = None,
+        source_book: OrderBookSnapshotEvent | None = None,
     ) -> RiskEvaluationEventResult:
         """Run risk evaluation and return its canonical event contracts."""
 
         check_requested_event = self.event_factory.build_check_requested_event(
             intent,
             input_snapshot,
+            source_book=source_book,
         )
         result = await self.service.evaluate_and_persist_result(
             intent,
@@ -136,12 +138,14 @@ class RiskEvaluationEventWorkflow:
         *,
         approved_order_request: RiskApprovedOrderRequest | None = None,
         reservation_request: RiskCapitalReservationRequest | None = None,
+        source_book: OrderBookSnapshotEvent | None = None,
     ) -> RiskEvaluationEventResult:
         """Run risk evaluation and persist its canonical events before commit."""
 
         check_requested_event = self.event_factory.build_check_requested_event(
             intent,
             input_snapshot,
+            source_book=source_book,
         )
         event_result: RiskEvaluationEventResult | None = None
 
@@ -187,6 +191,11 @@ class RiskEvaluationEventWorkflow:
         evaluation_events = self.event_factory.build_evaluation_events(
             result,
             intent=intent,
+            request=(
+                check_requested_event
+                if check_requested_event.envelope.causation_id is not None
+                else None
+            ),
         )
         return RiskEvaluationEventResult(
             result=result,
