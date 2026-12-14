@@ -17,8 +17,9 @@ from pmrp.schemas.enums import Side
 from pmrp.schemas.events import RiskApprovedEvent
 from pmrp.schemas.identifiers import AccountId, OrderId
 from pmrp.schemas.market_data import OrderBookSnapshot
-from pmrp.schemas.orders import ApprovedOrder, Order, OrderStateTransition
+from pmrp.schemas.orders import Order, OrderStateTransition
 from pmrp.schemas.portfolio import CashBalance
+from pmrp.schemas.serialization import canonical_sha256
 from pmrp.simulation.errors import SimulationInputError
 
 _ZERO = Decimal(0)
@@ -28,6 +29,8 @@ class _PaperOrderStore(Protocol):
     async def claim(self, order: Order, transitions: tuple[OrderStateTransition, ...]) -> bool: ...
 
     async def get(self, order_id: OrderId) -> Order | None: ...
+
+    async def list_history(self, order_id: OrderId) -> tuple[OrderStateTransition, ...]: ...
 
 
 class _PaperCashStore(FillCashBalanceStore, Protocol):
@@ -95,17 +98,26 @@ class PaperExecutionWorkflow:
         async with self.unit_of_work_factory() as unit:
             existing = await unit.orders.get(order.order_id)
             if existing is not None:
-                return _existing_result(order, existing)
+                return await _existing_result(unit.orders, approval, existing)
+            balance = await unit.cash_balances.get_by_account_currency_for_update(
+                exchange=order.exchange,
+                account_id=order.account_id,
+                currency=self.planner.currency,
+            )
+            existing = await unit.orders.get(order.order_id)
+            if existing is not None:
+                return await _existing_result(unit.orders, approval, existing)
+            if balance is None:
+                raise SimulationInputError(
+                    "paper account must have a seeded balance", reason_code="paper_balance_missing"
+                )
             await self.gate.check(approval)
             outcome = self.lifecycle.project(approval, book, planner=self.planner)
             if not await unit.orders.claim(outcome.order, outcome.transitions):
-                return _existing_result(order, await unit.orders.get(order.order_id))
-            if outcome.fill_events:
-                balance = await unit.cash_balances.get_by_account_currency_for_update(
-                    exchange=order.exchange,
-                    account_id=order.account_id,
-                    currency=self.planner.currency,
+                return await _existing_result(
+                    unit.orders, approval, await unit.orders.get(order.order_id)
                 )
+            if outcome.fill_events:
                 _require_spendable_cash(balance, outcome.fill_events)
                 for event in outcome.fill_events:
                     await unit.canonical_events.add_events((event,))
@@ -127,7 +139,11 @@ class PaperExecutionWorkflow:
             return PaperExecutionResult(outcome.order, applied=True)
 
 
-def _existing_result(approval: ApprovedOrder, recorded: Order | None) -> PaperExecutionResult:
+async def _existing_result(
+    orders: _PaperOrderStore, approval: RiskApprovedEvent, recorded: Order | None
+) -> PaperExecutionResult:
+    approved = approval.approved_order
+    history = await orders.list_history(approved.order_id)
     fields = (
         "order_id",
         "intent_id",
@@ -149,10 +165,14 @@ def _existing_result(approval: ApprovedOrder, recorded: Order | None) -> PaperEx
     )
     if (
         recorded is None
-        or any(getattr(approval, field) != getattr(recorded, field) for field in fields)
+        or not history
+        or history[0].source_event_id != approval.envelope.event_id
+        or history[0].reason_code != "paper_approval_evidence"
+        or history[0].reason_text != canonical_sha256(approval)
+        or any(getattr(approved, field) != getattr(recorded, field) for field in fields)
         or (
-            recorded.created_at != approval.approved_at
-            or recorded.expires_at != approval.approval_expires_at
+            recorded.created_at != approved.approved_at
+            or recorded.expires_at != approved.approval_expires_at
         )
     ):
         raise SimulationInputError(
@@ -161,13 +181,7 @@ def _existing_result(approval: ApprovedOrder, recorded: Order | None) -> PaperEx
     return PaperExecutionResult(recorded, applied=False)
 
 
-def _require_spendable_cash(
-    balance: CashBalance | None, events: tuple[PaperOrderFillEvent, ...]
-) -> None:
-    if balance is None:
-        raise SimulationInputError(
-            "paper account must have a seeded balance", reason_code="paper_balance_missing"
-        )
+def _require_spendable_cash(balance: CashBalance, events: tuple[PaperOrderFillEvent, ...]) -> None:
     with localcontext(ledger_arithmetic_context()):
         available = balance.available
         for event in events:

@@ -277,6 +277,7 @@ async def test_paper_workflow_posts_each_winning_fill_and_reuses_the_original_or
     assert original.applied
     assert original.order.status is OrderStatus.CANCELLED
     unit.orders.get.return_value = original.order
+    unit.orders.list_history.return_value = unit.orders.claim.await_args.args[1]
     replay = await workflow.execute(approval, _book(is_valid=False))
     assert not replay.applied
     assert replay.order == original.order
@@ -292,6 +293,17 @@ async def test_paper_workflow_posts_each_winning_fill_and_reuses_the_original_or
     for call in accounting.apply_in_transaction.await_args_list:
         assert call.args[0] is unit
         assert call.kwargs["require_cash_balance"]
+
+    changed = approval.model_copy(
+        update={
+            "approved_order": approval.approved_order.model_copy(
+                update={"idempotency_key": "changed-key"}
+            )
+        }
+    )
+    with pytest.raises(SimulationInputError, match="does not match the paper approval"):
+        await workflow.execute(changed, _book())
+    unit.commit.assert_awaited_once()
 
 
 async def test_paper_workflow_refuses_stop_signal_and_overdrawn_cash() -> None:
@@ -310,12 +322,13 @@ async def test_paper_workflow_refuses_stop_signal_and_overdrawn_cash() -> None:
 
 async def test_paper_workflow_does_not_post_when_the_concurrent_claim_loses() -> None:
     workflow, unit, accounting, _, approval = _paper_workflow()
-    existing = workflow.lifecycle.project(approval, _book(), planner=workflow.planner).order
-    unit.orders.get.side_effect = [None, existing]
+    outcome = workflow.lifecycle.project(approval, _book(), planner=workflow.planner)
+    unit.orders.get.side_effect = [None, None, outcome.order]
     unit.orders.claim.return_value = False
+    unit.orders.list_history.return_value = outcome.transitions
     replay = await workflow.execute(approval, _book())
     assert not replay.applied
-    assert replay.order == existing
+    assert replay.order == outcome.order
     accounting.apply_in_transaction.assert_not_awaited()
     unit.commit.assert_not_awaited()
 
@@ -329,6 +342,7 @@ def _paper_workflow(
     unit.__aenter__.return_value = unit
     unit.orders.get = AsyncMock(return_value=None)
     unit.orders.claim = AsyncMock(return_value=True)
+    unit.orders.list_history = AsyncMock(return_value=())
     unit.cash_balances.get_by_account_currency_for_update = AsyncMock(
         return_value=CashBalance(
             balance_id="cash_paper_test",
