@@ -3,21 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Mapping
 
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import (
     ConcurrencyError,
+    ConnectionClosed,
     InvalidHandshake,
+    InvalidMessage,
     InvalidState,
+    InvalidStatus,
     PayloadTooBig,
     ProtocolError,
     TooManyFragments,
     WebSocketException,
 )
+from websockets.frames import CloseCode
 
 from pmrp.adapters.base.errors import (
     AdapterEndpointCategory,
+    AdapterError,
     AdapterProtocolError,
     AdapterTimeoutError,
     AdapterTransportError,
@@ -35,7 +41,20 @@ _MAX_FRAME_BYTES = 1024 * 1024
 _MAX_QUEUED_FRAMES = 16
 
 # The driver raises these when a peer breaks the protocol; retrying cannot fix them.
-_PROTOCOL_FAILURES = (InvalidHandshake, ProtocolError, PayloadTooBig, TooManyFragments)
+# In practice the asyncio driver converts most of them into a ConnectionClosed carrying a
+# close code, which _closed_failure classifies, so these arms are the defensive edge.
+_PROTOCOL_FAILURES = (ProtocolError, PayloadTooBig, TooManyFragments)
+
+# Close codes the peer or the driver sends when a frame broke the protocol.
+_PROTOCOL_CLOSE_CODES = frozenset(
+    {
+        CloseCode.PROTOCOL_ERROR,
+        CloseCode.UNSUPPORTED_DATA,
+        CloseCode.INVALID_DATA,
+        CloseCode.MESSAGE_TOO_BIG,
+        CloseCode.MANDATORY_EXTENSION,
+    }
+)
 
 # These two signal caller misuse, so they escape unwrapped instead of posing as
 # exchange failures. Their messages are driver-authored constants, not payloads.
@@ -58,9 +77,10 @@ class PolymarketPublicTransport(PolymarketWebSocketTransport):
         *,
         close_timeout_seconds: int = POLYMARKET_DEFAULT_WEBSOCKET_TIMEOUT_SECONDS,
     ) -> None:
-        _validate_timeout_seconds(close_timeout_seconds)
         self._connection = connection
-        self._close_timeout_seconds = close_timeout_seconds
+        self._close_timeout_seconds = _validate_timeout_seconds(
+            close_timeout_seconds, field_name="close_timeout_seconds"
+        )
 
     @classmethod
     async def open(
@@ -80,6 +100,15 @@ class PolymarketPublicTransport(PolymarketWebSocketTransport):
             )
         except TimeoutError:
             raise _timeout("opening") from None
+        except InvalidStatus as exc:
+            # A gateway that is rolling, overloaded, or rate limiting answers with a status
+            # a later attempt can succeed past, so only a refusal of this request is final.
+            if exc.response.status_code == 429 or exc.response.status_code >= 500:
+                raise _transport_error("opening") from None
+            raise _protocol("rejected the handshake") from None
+        except InvalidMessage:
+            # The driver reports a reset or EOF mid-handshake as a malformed response.
+            raise _transport_error("opening") from None
         except InvalidHandshake:
             raise _protocol("rejected the handshake") from None
         except (OSError, WebSocketException):
@@ -95,6 +124,8 @@ class PolymarketPublicTransport(PolymarketWebSocketTransport):
             raise _timeout("receiving") from None
         except _CALLER_MISUSE:
             raise
+        except ConnectionClosed as exc:
+            raise _closed_failure(exc, "receiving") from None
         except _PROTOCOL_FAILURES:
             raise _protocol("received an unusable frame") from None
         except (OSError, WebSocketException):
@@ -116,6 +147,8 @@ class PolymarketPublicTransport(PolymarketWebSocketTransport):
             raise
         except _CALLER_MISUSE:
             raise
+        except ConnectionClosed as exc:
+            raise _closed_failure(exc, "sending") from None
         except _PROTOCOL_FAILURES:
             raise _protocol("refused an outbound frame") from None
         except (OSError, WebSocketException):
@@ -136,13 +169,18 @@ class PolymarketPublicTransport(PolymarketWebSocketTransport):
             raise
         except _CALLER_MISUSE:
             raise
+        except ConnectionClosed as exc:
+            raise _closed_failure(exc, "closing") from None
         except (OSError, WebSocketException):
             raise _transport_error("closing") from None
 
     def _abort(self) -> None:
         """Drop a socket the driver may still be draining, so no caller waits on it."""
 
-        self._connection.transport.abort()
+        # This runs while an adapter error is being raised; a driver or event-loop failure
+        # here must not replace that error with one from the teardown.
+        with contextlib.suppress(Exception):
+            self._connection.transport.abort()
 
 
 def _timeout(operation: str) -> AdapterTimeoutError:
@@ -159,6 +197,15 @@ def _transport_error(operation: str) -> AdapterTransportError:
         exchange="polymarket",
         endpoint_category=_SCOPE,
     )
+
+
+def _closed_failure(exc: ConnectionClosed, operation: str) -> AdapterError:
+    """Separate a close that followed a protocol breach from an ordinary disconnect."""
+
+    for frame in (exc.rcvd, exc.sent):
+        if frame is not None and frame.code in _PROTOCOL_CLOSE_CODES:
+            return _protocol(f"closed after a protocol breach while {operation}")
+    return _transport_error(operation)
 
 
 def _protocol(outcome: str) -> AdapterProtocolError:

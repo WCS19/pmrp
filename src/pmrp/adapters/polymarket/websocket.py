@@ -248,7 +248,9 @@ class PolymarketWebSocketConnection:
     ) -> None:
         self._transport = transport
         self._record_frame = record_frame
-        self._operation_timeout_seconds = _validate_timeout_seconds(operation_timeout_seconds)
+        self._operation_timeout_seconds = _validate_timeout_seconds(
+            operation_timeout_seconds, field_name="operation_timeout_seconds"
+        )
         self._subscription: PolymarketWebSocketSubscriptionState | None = None
         self._closed = False
         self._capture_failed = False
@@ -537,16 +539,16 @@ def _freeze_payload(value: Mapping[str, object], *, field_name: str) -> Mapping[
         raise ValueError(str(exc)) from exc
 
 
-def _validate_timeout_seconds(value: int) -> int:
+def _validate_timeout_seconds(value: int, *, field_name: str = "timeout_seconds") -> int:
     if isinstance(value, bool) or not isinstance(value, int):
-        msg = "Polymarket WebSocket timeout_seconds must be an integer"
+        msg = f"Polymarket WebSocket {field_name} must be an integer"
         raise TypeError(msg)
     if value <= 0:
-        msg = "Polymarket WebSocket timeout_seconds must be positive"
+        msg = f"Polymarket WebSocket {field_name} must be positive"
         raise ValueError(msg)
     if value > _POLYMARKET_WEBSOCKET_TIMEOUT_MAX_SECONDS:
         msg = (
-            "Polymarket WebSocket timeout_seconds must be at most "
+            f"Polymarket WebSocket {field_name} must be at most "
             f"{_POLYMARKET_WEBSOCKET_TIMEOUT_MAX_SECONDS}"
         )
         raise ValueError(msg)
