@@ -54,6 +54,7 @@ from pmrp.risk import (
     RiskContext,
     RiskReconciliationHealthState,
 )
+from pmrp.risk.events import MARKET_DATA_EVENT_ID_ATTRIBUTE, MARKET_DATA_SNAPSHOT_HASH_ATTRIBUTE
 from pmrp.schemas.enums import (
     ExchangeName,
     LiquidityRole,
@@ -89,6 +90,7 @@ from pmrp.schemas.portfolio import (
     SettlementStatus,
 )
 from pmrp.schemas.risk import KillSwitchScope, KillSwitchState, RiskDecision, RiskRuleResult
+from pmrp.schemas.serialization import canonical_sha256
 from pmrp.simulation.errors import SimulationInputError
 from pmrp.simulation.fee_models import FeeRule, FeeTableModel
 from pmrp.storage import (
@@ -4537,6 +4539,18 @@ async def _assert_atomic_paper_execution_workflow() -> None:
         idempotency_key="atomic-paper-integration",
         correlation_id="corr_atomic_paper",
     )
+    book = OrderBookSnapshot(
+        market_id=order.market_id,
+        contract_id=order.contract_id,
+        exchange=order.exchange,
+        received_at=order.approved_at,
+        bids=(OrderBookLevel(price="0.3", quantity="1"),),
+        asks=(OrderBookLevel(price="0.4", quantity="1"), OrderBookLevel(price="0.5", quantity="2")),
+    )
+    evidence = {
+        MARKET_DATA_EVENT_ID_ATTRIBUTE: "evt_atomic_paper_book",
+        MARKET_DATA_SNAPSHOT_HASH_ATTRIBUTE: canonical_sha256(book),
+    }
     approval = RiskApprovedEvent(
         envelope=factory.create_envelope(
             event_type=RISK_APPROVED_EVENT_TYPE,
@@ -4548,6 +4562,8 @@ async def _assert_atomic_paper_execution_workflow() -> None:
             strategy_id=order.strategy_id,
             order_id=order.order_id,
             correlation_id=order.correlation_id,
+            causation_id=EventId("evt_atomic_paper_risk_request"),
+            attributes=evidence,
         ),
         decision=RiskDecision(
             risk_decision_id=order.risk_decision_id,
@@ -4571,15 +4587,6 @@ async def _assert_atomic_paper_execution_workflow() -> None:
         ),
         approved_order=order,
     )
-    book = OrderBookSnapshot(
-        market_id=order.market_id,
-        contract_id=order.contract_id,
-        exchange=order.exchange,
-        received_at=now,
-        bids=(OrderBookLevel(price="0.3", quantity="1"),),
-        asks=(OrderBookLevel(price="0.4", quantity="1"), OrderBookLevel(price="0.5", quantity="2")),
-    )
-
     gate = PaperRiskGate(
         PaperExecutionScope(
             ExchangeName.KALSHI,
@@ -4685,6 +4692,8 @@ async def _assert_atomic_paper_execution_workflow() -> None:
             await unit.canonical_events.add_event(approval)
             await unit.kill_switches.add(switch)
             await unit.commit()
+        with pytest.raises(SimulationInputError, match="book does not match the risk approval"):
+            await workflow.execute(approval, book.model_copy(update={"is_valid": False}))
         with pytest.raises(
             SimulationInputError, match="durable kill switch blocks paper execution"
         ):
@@ -4779,6 +4788,8 @@ async def _assert_atomic_paper_execution_workflow() -> None:
                 strategy_id=order.strategy_id,
                 order_id=rival_order.order_id,
                 correlation_id=order.correlation_id,
+                causation_id=EventId("evt_atomic_paper_rival_risk_request"),
+                attributes=evidence,
             ),
             decision=RiskDecision.model_validate(
                 {
