@@ -10,9 +10,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from pmrp.schemas.events import (
     PORTFOLIO_POSITION_CHANGED_EVENT_TYPE,
+    RISK_APPROVED_EVENT_TYPE,
     EventEnvelope,
     PositionChangedEvent,
     PositionChangedEventV2,
+    RiskApprovedEvent,
 )
 from pmrp.schemas.identifiers import EventId
 from pmrp.schemas.serialization import canonical_json, canonical_sha256, to_canonical_data
@@ -53,6 +55,32 @@ class CanonicalEventRepository:
     ) -> PositionChangedEvent | PositionChangedEventV2 | None:
         """Read and verify a historical position-change event by global ID."""
 
+        row = await self._get_by_type(event_id, event_type=PORTFOLIO_POSITION_CHANGED_EVENT_TYPE)
+        return None if row is None else _position_change_from_row(row)
+
+    async def matches_risk_approval(self, event: RiskApprovedEvent) -> bool:
+        """Verify that the exact proposed approval already exists in canonical storage."""
+
+        envelope = event.envelope
+        row = await self._get_by_type(envelope.event_id, event_type=RISK_APPROVED_EVENT_TYPE)
+        if row is None:
+            return False
+        if canonical_sha256(row.payload) != row.payload_hash:
+            raise InvariantViolationError("stored risk approval does not match its payload hash")
+        if canonical_sha256(event) != row.payload_hash:
+            return False
+        if (
+            envelope.event_id != row.event_id
+            or envelope.occurred_at != row.occurred_at
+            or envelope.causation_id != row.causation_id
+            or envelope.schema_version != row.schema_version
+        ):
+            raise InvariantViolationError("stored risk approval does not match its event index")
+        return True
+
+    async def _get_by_type(
+        self, event_id: EventId | str, *, event_type: str
+    ) -> CanonicalEventRow | None:
         identifier = event_id if type(event_id) is EventId else EventId(event_id)
         statement = (
             select(CanonicalEventRow)
@@ -64,17 +92,14 @@ class CanonicalEventRepository:
             )
             .where(
                 EventIdRow.event_id == str(identifier),
-                CanonicalEventRow.event_type == PORTFOLIO_POSITION_CHANGED_EVENT_TYPE,
+                CanonicalEventRow.event_type == event_type,
             )
         )
         try:
             result = await self._session.execute(statement)
         except SQLAlchemyError as exc:
             raise classify_storage_error(exc) from None
-        row = result.scalar_one_or_none()
-        if row is None:
-            return None
-        return _position_change_from_row(row)
+        return result.scalar_one_or_none()
 
 
 def _position_change_from_row(

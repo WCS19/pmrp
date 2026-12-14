@@ -11,10 +11,14 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.sql import ClauseElement
 
+from pmrp.clock import FrozenClock
+from pmrp.events import EventFactory, default_event_type_registry
+from pmrp.risk import RiskEventFactory
 from pmrp.schemas.enums import (
     DataQualityFlag,
     ExchangeName,
     OrderType,
+    RiskDecisionStatus,
     Side,
     TimeInForce,
 )
@@ -24,13 +28,14 @@ from pmrp.schemas.events import (
     EventEnvelope,
     PositionChangedEvent,
     PositionChangedEventV2,
+    RiskApprovedEvent,
     RiskCheckRequestedEvent,
 )
 from pmrp.schemas.identifiers import AccountId, ContractId, MarketId, StrategyId
 from pmrp.schemas.numeric import Money
-from pmrp.schemas.orders import OrderIntent
+from pmrp.schemas.orders import ApprovedOrder, OrderIntent
 from pmrp.schemas.portfolio import Position, PositionV2
-from pmrp.schemas.risk import RiskInputSnapshot
+from pmrp.schemas.risk import RiskDecision, RiskInputSnapshot, RiskRuleResult
 from pmrp.schemas.serialization import canonical_sha256
 from pmrp.storage import InvariantViolationError, PersistenceTimeoutError
 from pmrp.storage.models import CanonicalEventRow, EventIdRow
@@ -173,6 +178,97 @@ async def test_position_lookup_omits_driver_details_from_traceback() -> None:
     with pytest.raises(PersistenceTimeoutError, match="timed out") as failure:
         await repository.get_position_change("evt_position_missing")
     assert detail not in "".join(format_exception(failure.value))
+
+
+async def test_repository_verifies_exact_risk_approval_via_global_id() -> None:
+    event = _risk_approval()
+    _, row = canonical_event_to_rows(event)
+    session = _FakeSession(row=row)
+    repository = CanonicalEventRepository(session)  # type: ignore[arg-type]
+
+    assert await repository.matches_risk_approval(event)
+    (statement,) = session.statements
+    sql = str(
+        statement.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})
+    )
+    assert "canonical_events.occurred_at = pmrp_event.event_ids.occurred_at" in sql
+    assert f"event_ids.event_id = '{event.envelope.event_id}'" in sql
+    assert f"canonical_events.event_type = '{event.envelope.event_type}'" in sql
+
+
+async def test_repository_rejects_absent_or_altered_approval() -> None:
+    event = _risk_approval()
+    absent = CanonicalEventRepository(_FakeSession())  # type: ignore[arg-type]
+    assert not await absent.matches_risk_approval(event)
+
+    _, row = canonical_event_to_rows(event)
+    repository = CanonicalEventRepository(_FakeSession(row=row))  # type: ignore[arg-type]
+    forged = event.approved_order.model_copy(update={"idempotency_key": "another-approval"})
+    assert not await repository.matches_risk_approval(
+        event.model_copy(update={"approved_order": forged})
+    )
+
+
+@pytest.mark.parametrize(("field", "value"), [("payload_hash", "changed"), ("schema_version", 2)])
+async def test_repository_raises_on_corrupt_stored_approval(field: str, value: object) -> None:
+    event = _risk_approval()
+    _, row = canonical_event_to_rows(event)
+    setattr(row, field, value)
+    repository = CanonicalEventRepository(_FakeSession(row=row))  # type: ignore[arg-type]
+    with pytest.raises(InvariantViolationError, match="stored risk approval does not match"):
+        await repository.matches_risk_approval(event)
+
+
+def _risk_approval() -> RiskApprovedEvent:
+    intent = _intent()
+    decision = RiskDecision(
+        risk_decision_id="risk_canonical_event_repo",
+        intent_id=intent.intent_id,
+        status=RiskDecisionStatus.APPROVED,
+        evaluated_at=NOW,
+        input_snapshot_id=_input_snapshot().risk_input_snapshot_id,
+        rule_results=(
+            RiskRuleResult(
+                rule_id="test", rule_version="1", passed=True, reason_code="test", evaluated_at=NOW
+            ),
+        ),
+        approved_quantity=intent.quantity,
+        approved_limit_price=intent.limit_price,
+        configuration_hash="test",
+        correlation_id=intent.correlation_id,
+    )
+    order = ApprovedOrder.model_validate(
+        {
+            **intent.model_dump(
+                include={
+                    "intent_id",
+                    "strategy_id",
+                    "market_id",
+                    "contract_id",
+                    "outcome_id",
+                    "side",
+                    "quantity",
+                    "limit_price",
+                    "order_type",
+                    "time_in_force",
+                    "post_only",
+                    "reduce_only",
+                    "idempotency_key",
+                    "correlation_id",
+                }
+            ),
+            "order_id": "ord_canonical_event_repo",
+            "risk_decision_id": decision.risk_decision_id,
+            "exchange": ExchangeName.KALSHI.value,
+            "account_id": ACCOUNT_ID,
+            "approved_at": NOW,
+            "client_order_id": "client-canonical-risk-approval",
+        }
+    )
+    factory = RiskEventFactory(
+        EventFactory(clock=FrozenClock(NOW), registry=default_event_type_registry())
+    )
+    return factory.build_approved_event(decision, order)
 
 
 def _position_changed_event(version: int) -> PositionChangedEvent | PositionChangedEventV2:
