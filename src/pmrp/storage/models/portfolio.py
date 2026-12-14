@@ -14,6 +14,7 @@ from sqlalchemy import (
     Index,
     Integer,
     Numeric,
+    String,
     Text,
     UniqueConstraint,
     desc,
@@ -23,6 +24,29 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Mapped, mapped_column
 
 from pmrp.storage.models.base import StorageBase
+
+
+class PaperAccountSeedRow(StorageBase):
+    """Idempotent opening-funds configuration for an explicitly paper account."""
+
+    __tablename__ = "paper_account_seeds"
+    __table_args__ = (
+        CheckConstraint("opening_amount > 0", name="opening_amount"),
+        CheckConstraint("currency ~ '^[A-Z]{3}$'", name="currency"),
+        CheckConstraint("seed_hash ~ '^sha256:[0-9a-f]{64}$'", name="seed_hash"),
+        {"schema": "pmrp_portfolio"},
+    )
+
+    account_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("pmrp_core.exchange_accounts.account_id"), primary_key=True
+    )
+    exchange: Mapped[str] = mapped_column(Text, nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    opening_amount: Mapped[Decimal] = mapped_column(Numeric(38, 18), nullable=False)
+    seed_hash: Mapped[str] = mapped_column(String(71), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
 
 
 class PositionRow(StorageBase):
