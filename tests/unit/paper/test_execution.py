@@ -25,6 +25,7 @@ from pmrp.paper.authorization import PaperExecutionScope, PaperRiskGate
 from pmrp.paper.lifecycle import PaperOrderLifecycle
 from pmrp.paper.workflow import PaperExecutionWorkflow
 from pmrp.portfolio import PortfolioProjectionError
+from pmrp.risk.events import MARKET_DATA_EVENT_ID_ATTRIBUTE, MARKET_DATA_SNAPSHOT_HASH_ATTRIBUTE
 from pmrp.schemas.enums import (
     ExchangeName,
     LiquidityRole,
@@ -43,6 +44,7 @@ from pmrp.schemas.events import (
 from pmrp.schemas.identifiers import (
     AccountId,
     ContractId,
+    EventId,
     ExchangeId,
     MarketId,
     OutcomeId,
@@ -52,6 +54,7 @@ from pmrp.schemas.market_data import OrderBookLevel, OrderBookSnapshot
 from pmrp.schemas.orders import ApprovedOrder
 from pmrp.schemas.portfolio import CashBalance
 from pmrp.schemas.risk import RiskDecision, RiskRuleResult
+from pmrp.schemas.serialization import canonical_sha256
 from pmrp.simulation.errors import SimulationInputError
 from pmrp.simulation.fee_models import FeeRule, FeeTableModel
 
@@ -332,6 +335,19 @@ async def test_paper_workflow_refuses_stop_signal_and_overdrawn_cash() -> None:
     unit.commit.assert_not_awaited()
 
 
+async def test_paper_workflow_refuses_missing_or_replaced_risk_book() -> None:
+    workflow, unit, _, gate, approval = _paper_workflow()
+    unlinked = approval.model_copy(
+        update={"envelope": approval.envelope.model_copy(update={"attributes": {}})}
+    )
+    with pytest.raises(SimulationInputError, match="requires a risk-linked book event"):
+        await workflow.execute(unlinked, _book())
+    with pytest.raises(SimulationInputError, match="book does not match the risk approval"):
+        await workflow.execute(approval, _book(is_valid=False))
+    gate.check.assert_not_awaited()
+    unit.orders.claim.assert_not_awaited()
+
+
 async def test_paper_workflow_does_not_post_when_the_concurrent_claim_loses() -> None:
     workflow, unit, accounting, _, approval = _paper_workflow()
     outcome = workflow.lifecycle.project(approval, _book(), planner=workflow.planner)
@@ -582,6 +598,11 @@ def _approved_event(order: ApprovedOrder, factory: EventFactory) -> RiskApproved
         strategy_id=order.strategy_id,
         order_id=order.order_id,
         correlation_id=order.correlation_id,
+        causation_id=EventId("evt_paper_risk_request"),
+        attributes={
+            MARKET_DATA_EVENT_ID_ATTRIBUTE: "evt_paper_book",
+            MARKET_DATA_SNAPSHOT_HASH_ATTRIBUTE: canonical_sha256(_book()),
+        },
     )
     return RiskApprovedEvent(envelope=envelope, decision=decision, approved_order=order)
 

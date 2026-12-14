@@ -15,9 +15,10 @@ from pmrp.portfolio import FillAccountingWorkflow, PortfolioCanonicalEvent
 from pmrp.portfolio.carrying_cost import ledger_arithmetic_context
 from pmrp.portfolio.fill_accounting import FillAccountingUnitOfWork, FillCashBalanceStore
 from pmrp.portfolio.workflow import PortfolioEventStore
+from pmrp.risk.events import MARKET_DATA_EVENT_ID_ATTRIBUTE, MARKET_DATA_SNAPSHOT_HASH_ATTRIBUTE
 from pmrp.schemas.enums import Side
 from pmrp.schemas.events import RiskApprovedEvent
-from pmrp.schemas.identifiers import AccountId, OrderId
+from pmrp.schemas.identifiers import AccountId, EventId, OrderId
 from pmrp.schemas.market_data import OrderBookSnapshot
 from pmrp.schemas.orders import Order, OrderStateTransition
 from pmrp.schemas.portfolio import CashBalance
@@ -124,6 +125,7 @@ class PaperExecutionWorkflow:
                 raise SimulationInputError(
                     "paper account must have a seeded balance", reason_code="paper_balance_missing"
                 )
+            _require_approved_book(approval, book)
             await self.gate.authorize(approval, unit, lifetime=permit)
             outcome = self.lifecycle.project(approval, book, planner=self.planner)
             if not await unit.orders.claim(outcome.order, outcome.transitions):
@@ -157,6 +159,25 @@ class PaperExecutionWorkflow:
                     "paper fill already belongs to a different posting",
                     reason_code="paper_fill_conflict",
                 )
+
+
+def _require_approved_book(approval: RiskApprovedEvent, book: OrderBookSnapshot) -> None:
+    envelope = approval.envelope
+    attributes = envelope.attributes
+    try:
+        EventId.validate(attributes.get(MARKET_DATA_EVENT_ID_ATTRIBUTE))
+    except (TypeError, ValueError):
+        raise SimulationInputError(
+            "paper execution requires a risk-linked book event",
+            reason_code="paper_book_evidence_missing",
+        ) from None
+    if not isinstance(envelope.causation_id, EventId) or attributes.get(
+        MARKET_DATA_SNAPSHOT_HASH_ATTRIBUTE
+    ) != canonical_sha256(book):
+        raise SimulationInputError(
+            "paper execution book does not match the risk approval",
+            reason_code="paper_book_evidence_mismatch",
+        )
 
 
 async def _existing_result(
