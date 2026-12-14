@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from typing import Protocol
@@ -103,7 +103,8 @@ class PaperExecutionWorkflow:
             raise SimulationInputError(
                 "approval does not match the paper account", reason_code="paper_account_mismatch"
             )
-        async with self.unit_of_work_factory() as unit:
+        # The permit must outlive transaction exit, including rollback after a failed post.
+        async with AsyncExitStack() as permit, self.unit_of_work_factory() as unit:
             existing = await unit.orders.get(order.order_id)
             if existing is not None:
                 return await _existing_result(unit.orders, approval, existing)
@@ -119,15 +120,15 @@ class PaperExecutionWorkflow:
                 raise SimulationInputError(
                     "paper account must have a seeded balance", reason_code="paper_balance_missing"
                 )
-            async with self.gate.authorize(approval, unit):
-                outcome = self.lifecycle.project(approval, book, planner=self.planner)
-                if not await unit.orders.claim(outcome.order, outcome.transitions):
-                    return await _existing_result(
-                        unit.orders, approval, await unit.orders.get(order.order_id)
-                    )
-                await self._post_fills(unit, balance, outcome.fill_events)
-                await unit.commit()
-                return PaperExecutionResult(outcome.order, applied=True)
+            await permit.enter_async_context(self.gate.authorize(approval, unit))
+            outcome = self.lifecycle.project(approval, book, planner=self.planner)
+            if not await unit.orders.claim(outcome.order, outcome.transitions):
+                return await _existing_result(
+                    unit.orders, approval, await unit.orders.get(order.order_id)
+                )
+            await self._post_fills(unit, balance, outcome.fill_events)
+            await unit.commit()
+            return PaperExecutionResult(outcome.order, applied=True)
 
     async def _post_fills(
         self,

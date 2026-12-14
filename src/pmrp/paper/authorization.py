@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Protocol
 
-from pmrp.schemas.enums import RiskDecisionStatus, Side
+from pmrp.schemas.enums import ExchangeName, RiskDecisionStatus, Side
 from pmrp.schemas.events import RiskApprovedEvent
 from pmrp.schemas.identifiers import (
     AccountId,
@@ -23,6 +23,12 @@ from pmrp.simulation.errors import SimulationInputError
 
 class PaperApprovalStore(Protocol):
     async def matches_risk_approval(self, event: RiskApprovedEvent) -> bool: ...
+
+
+class PaperAccountBindingStore(Protocol):
+    async def lock_paper_account(
+        self, *, account_id: AccountId, exchange: ExchangeName
+    ) -> bool: ...
 
 
 class PaperKillSwitchStore(Protocol):
@@ -43,13 +49,15 @@ class PaperAuthorizationTransaction(Protocol):
     @property
     def kill_switches(self) -> PaperKillSwitchStore: ...
 
+    @property
+    def paper_accounts(self) -> PaperAccountBindingStore: ...
+
 
 @dataclass(frozen=True, slots=True)
 class PaperExecutionScope:
     """The one simulated account, strategy and buy instrument admitted to a session."""
 
-    exchange: str
-    exchange_id: ExchangeId
+    exchange: ExchangeName
     account_id: AccountId
     strategy_id: StrategyId
     market_id: MarketId
@@ -57,10 +65,9 @@ class PaperExecutionScope:
     outcome_id: OutcomeId
 
     def __post_init__(self) -> None:
-        if not self.exchange or self.exchange.strip() != self.exchange:
-            raise ValueError("paper execution scope requires an exchange")
+        if not isinstance(self.exchange, ExchangeName):
+            raise TypeError("paper execution scope requires a canonical exchange")
         for value, identifier in (
-            (self.exchange_id, ExchangeId),
             (self.account_id, AccountId),
             (self.strategy_id, StrategyId),
             (self.market_id, MarketId),
@@ -69,6 +76,12 @@ class PaperExecutionScope:
         ):
             if not isinstance(value, identifier):
                 raise TypeError("paper execution scope requires canonical identifiers")
+
+    @property
+    def exchange_id(self) -> ExchangeId:
+        """Derive paper exchange scope from the canonical registry exchange key."""
+
+        return ExchangeId(f"xchg_{self.exchange.value}")
 
 
 class PaperRiskGate:
@@ -95,7 +108,7 @@ class PaperRiskGate:
         order, scope = approval.approved_order, self._scope
         if (
             approval.decision.status is not RiskDecisionStatus.APPROVED
-            or order.exchange != scope.exchange
+            or order.exchange != scope.exchange.value
             or order.account_id != scope.account_id
             or order.strategy_id != scope.strategy_id
             or order.market_id != scope.market_id
@@ -110,6 +123,13 @@ class PaperRiskGate:
         self._check_running()
         async with self._permit:
             self._check_running()
+            if not await transaction.paper_accounts.lock_paper_account(
+                account_id=scope.account_id, exchange=scope.exchange
+            ):
+                raise SimulationInputError(
+                    "paper execution requires an enabled simulated account",
+                    reason_code="paper_account_unregistered",
+                )
             if not await transaction.canonical_events.matches_risk_approval(approval):
                 raise SimulationInputError(
                     "paper execution requires a persisted risk approval",

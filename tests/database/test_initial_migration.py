@@ -54,6 +54,7 @@ from pmrp.risk import (
     RiskReconciliationHealthState,
 )
 from pmrp.schemas.enums import (
+    ExchangeName,
     LiquidityRole,
     OrderStatus,
     OrderType,
@@ -101,7 +102,7 @@ from pmrp.storage.errors import (
     InvariantViolationError,
     StorageError,
 )
-from pmrp.storage.models import FillRow
+from pmrp.storage.models import ExchangeAccountRow, FillRow
 from pmrp.storage.repositories import (
     CanonicalEventContract,
     CashBalanceRepository,
@@ -4496,8 +4497,7 @@ async def _assert_atomic_paper_execution_workflow() -> None:
 
     gate = PaperRiskGate(
         PaperExecutionScope(
-            order.exchange,
-            ExchangeId("xchg_kalshi"),
+            ExchangeName.KALSHI,
             account,
             order.strategy_id,
             order.market_id,
@@ -4559,12 +4559,37 @@ async def _assert_atomic_paper_execution_workflow() -> None:
             )
             await unit.commit()
 
+        with pytest.raises(SimulationInputError, match="requires an enabled simulated account"):
+            await workflow.execute(approval, book)
+        live_account = AccountId("acct_atomic_live_not_paper")
+        async with sessions.begin() as session:
+            session.add_all(
+                (
+                    ExchangeAccountRow(
+                        account_id=str(account),
+                        exchange=order.exchange,
+                        environment="paper",
+                        enabled=True,
+                    ),
+                    ExchangeAccountRow(
+                        account_id=str(live_account),
+                        exchange=order.exchange,
+                        environment="live",
+                        enabled=True,
+                    ),
+                )
+            )
+        async with transaction() as unit:
+            assert not await unit.paper_accounts.lock_paper_account(
+                account_id=live_account, exchange=ExchangeName.KALSHI
+            )
+
         with pytest.raises(SimulationInputError, match="requires a persisted risk approval"):
             await workflow.execute(approval, book)
         switch = KillSwitchState(
-            kill_switch_id="kill_atomic_paper_account",
-            scope=KillSwitchScope.ACCOUNT,
-            scope_id=str(account),
+            kill_switch_id="kill_atomic_paper_exchange",
+            scope=KillSwitchScope.EXCHANGE,
+            scope_id="xchg_kalshi",
             active=True,
             activated_at=now,
             activated_by="test_operator",

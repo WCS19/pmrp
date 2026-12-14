@@ -26,6 +26,7 @@ from pmrp.paper.lifecycle import PaperOrderLifecycle
 from pmrp.paper.workflow import PaperExecutionWorkflow
 from pmrp.portfolio import PortfolioProjectionError
 from pmrp.schemas.enums import (
+    ExchangeName,
     LiquidityRole,
     OrderStatus,
     OrderType,
@@ -344,11 +345,29 @@ async def test_paper_workflow_does_not_post_when_the_concurrent_claim_loses() ->
     unit.commit.assert_not_awaited()
 
 
+async def test_paper_workflow_holds_permit_through_transaction_rollback() -> None:
+    workflow, unit, accounting, gate, approval = _paper_workflow()
+    accounting.apply_in_transaction.side_effect = RuntimeError("posting failed")
+
+    async def rollback(*_: object) -> bool:
+        assert gate.active is True
+        return False
+
+    unit.__aexit__.side_effect = rollback
+    with pytest.raises(RuntimeError, match="posting failed"):
+        await workflow.execute(approval, _book())
+    assert gate.active is False
+    unit.commit.assert_not_awaited()
+
+
 async def test_paper_risk_permit_checks_persisted_approval_and_matching_kill_switch_scopes() -> (
     None
 ):
     gate, unit, approval = _authorization()
     async with gate.authorize(approval, unit):
+        unit.paper_accounts.lock_paper_account.assert_awaited_once_with(
+            account_id=approval.approved_order.account_id, exchange=ExchangeName.KALSHI
+        )
         unit.canonical_events.matches_risk_approval.assert_awaited_once_with(approval)
         unit.kill_switches.lock_paper_execution_clear.assert_awaited_once_with(
             account_id=approval.approved_order.account_id,
@@ -365,6 +384,13 @@ async def test_paper_risk_permit_rejects_wrong_scope_missing_approval_and_kill_s
         async with gate.authorize(foreign, unit):
             pytest.fail("wrong account was authorized")
     unit.canonical_events.matches_risk_approval.assert_not_awaited()
+
+    unit.paper_accounts.lock_paper_account.return_value = False
+    with pytest.raises(SimulationInputError, match="enabled simulated account"):
+        async with gate.authorize(approval, unit):
+            pytest.fail("unregistered account was authorized")
+    unit.canonical_events.matches_risk_approval.assert_not_awaited()
+    unit.paper_accounts.lock_paper_account.return_value = True
 
     unit.canonical_events.matches_risk_approval.return_value = False
     with pytest.raises(SimulationInputError, match="persisted risk approval"):
@@ -425,8 +451,7 @@ async def test_paper_stop_denies_permit_when_requested_during_control_query() ->
 
 def _authorization() -> tuple[PaperRiskGate, MagicMock, RiskApprovedEvent]:
     scope = PaperExecutionScope(
-        "kalshi",
-        ExchangeId("xchg_kalshi"),
+        ExchangeName.KALSHI,
         ACCOUNT,
         StrategyId("strat_paper_test"),
         MarketId("mkt_paper_test"),
@@ -434,6 +459,7 @@ def _authorization() -> tuple[PaperRiskGate, MagicMock, RiskApprovedEvent]:
         OutcomeId("out_yes"),
     )
     unit = MagicMock()
+    unit.paper_accounts.lock_paper_account = AsyncMock(return_value=True)
     unit.canonical_events.matches_risk_approval = AsyncMock(return_value=True)
     unit.kill_switches.lock_paper_execution_clear = AsyncMock(return_value=True)
     return PaperRiskGate(scope), unit, _approved_event(_order(), _event_factory())
