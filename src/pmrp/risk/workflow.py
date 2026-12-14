@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import timedelta
 from typing import Protocol, runtime_checkable
 
-from pmrp.risk.context import RiskContext
+from pmrp.risk.context import RiskBooleanState, RiskContext
+from pmrp.risk.errors import RiskInputError
 from pmrp.risk.events import RiskEvaluationCanonicalEvent, RiskEventFactory
 from pmrp.risk.service import (
     RiskApprovedOrderRequest,
@@ -15,7 +17,7 @@ from pmrp.risk.service import (
     RiskEvaluationResult,
     RiskEvaluationUnitOfWork,
 )
-from pmrp.schemas.events import RiskCheckRequestedEvent
+from pmrp.schemas.events import OrderBookSnapshotEvent, RiskCheckRequestedEvent
 from pmrp.schemas.orders import OrderIntent
 from pmrp.schemas.risk import RiskInputSnapshot
 
@@ -136,13 +138,17 @@ class RiskEvaluationEventWorkflow:
         *,
         approved_order_request: RiskApprovedOrderRequest | None = None,
         reservation_request: RiskCapitalReservationRequest | None = None,
+        source_book: OrderBookSnapshotEvent | None = None,
     ) -> RiskEvaluationEventResult:
         """Run risk evaluation and persist its canonical events before commit."""
 
         check_requested_event = self.event_factory.build_check_requested_event(
             intent,
             input_snapshot,
+            source_book=source_book,
         )
+        if source_book is not None:
+            context = _context_with_source_book(context, input_snapshot, source_book)
         event_result: RiskEvaluationEventResult | None = None
 
         async def persist_events_before_commit(
@@ -187,6 +193,11 @@ class RiskEvaluationEventWorkflow:
         evaluation_events = self.event_factory.build_evaluation_events(
             result,
             intent=intent,
+            request=(
+                check_requested_event
+                if check_requested_event.envelope.causation_id is not None
+                else None
+            ),
         )
         return RiskEvaluationEventResult(
             result=result,
@@ -202,3 +213,23 @@ def _require_event_unit_of_work(
         msg = "risk event workflow requires canonical_events and outbox_messages stores"
         raise TypeError(msg)
     return unit_of_work
+
+
+def _context_with_source_book(
+    context: RiskContext, snapshot: RiskInputSnapshot, source: OrderBookSnapshotEvent
+) -> RiskContext:
+    book = source.snapshot
+    observed_at = min(book.received_at, book.exchange_occurred_at or book.received_at)
+    age_ms = (snapshot.captured_at - observed_at) // timedelta(milliseconds=1)
+    if context.evaluated_at < snapshot.captured_at or snapshot.market_data_age_ms != age_ms:
+        raise RiskInputError("risk snapshot time or market data age does not match its evidence")
+    crossed = bool(book.bids and book.asks and book.bids[0].price >= book.asks[0].price)
+    return replace(
+        context,
+        market_data_fresh={
+            **context.market_data_fresh,
+            book.market_id: RiskBooleanState(
+                value=book.is_valid and not crossed, observed_at=observed_at
+            ),
+        },
+    )

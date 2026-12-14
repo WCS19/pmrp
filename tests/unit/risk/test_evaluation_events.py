@@ -17,6 +17,7 @@ from pmrp.events import (
 )
 from pmrp.risk import (
     RiskApprovedOrderRequest,
+    RiskBooleanState,
     RiskBreachFactory,
     RiskBreachPolicy,
     RiskContext,
@@ -27,17 +28,22 @@ from pmrp.risk import (
     RiskEvaluationWorkflowEvent,
     RiskEventFactory,
 )
+from pmrp.risk.errors import RiskInputError
+from pmrp.risk.events import MARKET_DATA_EVENT_ID_ATTRIBUTE, MARKET_DATA_SNAPSHOT_HASH_ATTRIBUTE
 from pmrp.schemas.enums import ExchangeName, OrderType, RiskDecisionStatus, Side, TimeInForce
 from pmrp.schemas.events import (
+    MARKET_ORDER_BOOK_SNAPSHOT_EVENT_TYPE,
     RISK_APPROVED_EVENT_TYPE,
     RISK_CHECK_REQUESTED_EVENT_TYPE,
     RISK_LIMIT_BREACHED_EVENT_TYPE,
     RISK_REJECTED_EVENT_TYPE,
+    OrderBookSnapshotEvent,
     RiskApprovedEvent,
     RiskLimitBreachedEvent,
     RiskRejectedEvent,
 )
-from pmrp.schemas.identifiers import AccountId, ContractId, MarketId, StrategyId
+from pmrp.schemas.identifiers import AccountId, ContractId, EventId, MarketId, StrategyId
+from pmrp.schemas.market_data import OrderBookSnapshot
 from pmrp.schemas.orders import ApprovedOrder, OrderIntent
 from pmrp.schemas.risk import (
     RiskBreach,
@@ -46,6 +52,7 @@ from pmrp.schemas.risk import (
     RiskLimitScope,
     RiskRuleResult,
 )
+from pmrp.schemas.serialization import canonical_sha256
 
 pytestmark = pytest.mark.unit
 
@@ -156,31 +163,137 @@ async def test_risk_evaluation_event_workflow_builds_rejected_and_breach_events(
 async def test_risk_evaluation_event_workflow_persists_events_before_commit() -> None:
     decision = _decision()
     unit_of_work = _FakeUnitOfWork()
+    engine = _FakeEvaluator(decision=decision)
     workflow = RiskEvaluationEventWorkflow(
         service=RiskEvaluationService(
-            engine=_FakeEvaluator(decision=decision),
+            engine=engine,
             unit_of_work_factory=lambda: unit_of_work,
         ),
         event_factory=_risk_event_factory(),
     )
 
+    source = _source_book()
+    snapshot = _input_snapshot().model_copy(update={"market_data_age_ms": 0})
     result = await workflow.evaluate_persist_and_build_events(
         _intent(),
-        RiskContext(evaluated_at=NOW),
-        _input_snapshot(),
+        RiskContext(
+            evaluated_at=NOW,
+            market_data_fresh={MARKET_ID: RiskBooleanState(value=False, observed_at=NOW)},
+        ),
+        snapshot,
         approved_order_request=RiskApprovedOrderRequest(
             exchange=ExchangeName.KALSHI,
             account_id=ACCOUNT_ID,
         ),
+        source_book=source,
     )
 
     assert unit_of_work.committed == 1
     assert unit_of_work.rolled_back == 0
-    assert unit_of_work.snapshot_store.added == [_input_snapshot()]
+    assert unit_of_work.snapshot_store.added == [snapshot]
     assert unit_of_work.canonical_event_store.added == [result.all_events]
     assert unit_of_work.outbox_event_store.added == [result.all_events]
     assert unit_of_work.canonical_event_store.committed_when_added == [0]
     assert unit_of_work.outbox_event_store.committed_when_added == [0]
+    requested = result.check_requested_event.envelope
+    decided = result.evaluation_events[0].envelope
+    assert requested.causation_id == source.envelope.event_id
+    assert decided.causation_id == requested.event_id
+    assert decided.attributes[MARKET_DATA_EVENT_ID_ATTRIBUTE] == source.envelope.event_id
+    assert decided.attributes[MARKET_DATA_SNAPSHOT_HASH_ATTRIBUTE] == canonical_sha256(
+        source.snapshot
+    )
+    assert engine.calls[0][1].market_data_fresh_state(MARKET_ID) == RiskBooleanState(
+        value=True, observed_at=source.snapshot.received_at
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"contract_id": ContractId("ctr_unrelated")}, {"exchange_occurred_at": NOW}],
+)
+async def test_risk_workflow_rejects_unusable_source_book_before_evaluation(
+    changes: dict[str, object],
+) -> None:
+    engine = _FakeEvaluator(decision=_decision())
+    workflow = RiskEvaluationEventWorkflow(
+        service=RiskEvaluationService(engine=engine, unit_of_work_factory=_FakeUnitOfWork),
+        event_factory=_risk_event_factory(),
+    )
+    source = _source_book()
+    unusable = source.model_copy(update={"snapshot": source.snapshot.model_copy(update=changes)})
+    with pytest.raises(RiskInputError, match="does not match the intent"):
+        await workflow.evaluate_persist_and_build_events(
+            _intent(), RiskContext(evaluated_at=NOW), _input_snapshot(), source_book=unusable
+        )
+    assert engine.calls == []
+
+
+async def test_linked_workflow_rejects_unrelated_snapshot_age_before_evaluation() -> None:
+    engine = _FakeEvaluator(decision=_decision())
+    workflow = RiskEvaluationEventWorkflow(
+        service=RiskEvaluationService(engine=engine, unit_of_work_factory=_FakeUnitOfWork),
+        event_factory=_risk_event_factory(),
+    )
+    with pytest.raises(RiskInputError, match="age does not match its evidence"):
+        await workflow.evaluate_persist_and_build_events(
+            _intent(), RiskContext(evaluated_at=NOW), _input_snapshot(), source_book=_source_book()
+        )
+    assert engine.calls == []
+
+
+async def test_linked_workflow_rolls_back_a_decision_older_than_its_request() -> None:
+    unit = _FakeUnitOfWork()
+    decision = _rejected_decision().model_copy(update={"evaluated_at": NOW - timedelta(seconds=2)})
+    workflow = RiskEvaluationEventWorkflow(
+        service=RiskEvaluationService(
+            engine=_FakeEvaluator(decision=decision), unit_of_work_factory=lambda: unit
+        ),
+        event_factory=_risk_event_factory(),
+    )
+    with pytest.raises(RiskInputError, match="decision predates the check request"):
+        await workflow.evaluate_persist_and_build_events(
+            _intent(),
+            RiskContext(evaluated_at=NOW),
+            _input_snapshot().model_copy(update={"market_data_age_ms": 0}),
+            source_book=_source_book(),
+        )
+    assert unit.committed == 0
+    assert unit.rolled_back == 1
+
+
+def test_linked_rejection_refuses_scope_from_a_different_intent() -> None:
+    factory = _risk_event_factory()
+    intent = _intent()
+    request = factory.build_check_requested_event(
+        intent, _input_snapshot(), source_book=_source_book()
+    )
+    conflicting = intent.model_copy(update={"market_id": MarketId("mkt_other")})
+    with pytest.raises(RiskInputError, match="rejection intent does not match"):
+        factory.build_rejected_event(_rejected_decision(), intent=conflicting, request=request)
+
+
+def _source_book() -> OrderBookSnapshotEvent:
+    book = OrderBookSnapshot(
+        market_id=MARKET_ID,
+        contract_id=CONTRACT_ID,
+        exchange=ExchangeName.KALSHI.value,
+        received_at=_input_snapshot().captured_at,
+        bids=(),
+        asks=(),
+    )
+    return OrderBookSnapshotEvent(
+        envelope=_risk_event_factory().event_factory.create_envelope(
+            event_type=MARKET_ORDER_BOOK_SNAPSHOT_EVENT_TYPE,
+            producer="feed",
+            exchange=book.exchange,
+            event_id=EventId("evt_risk_source_book"),
+            received_at=book.received_at,
+            market_id=book.market_id,
+            correlation_id=_intent().correlation_id,
+        ),
+        snapshot=book,
+    )
 
 
 async def test_risk_evaluation_event_workflow_rolls_back_when_outbox_persist_fails() -> None:
