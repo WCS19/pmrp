@@ -24,6 +24,7 @@ from pmrp.events import (
     EventFactory,
     default_event_type_registry,
 )
+from pmrp.paper.authorization import PaperExecutionScope, PaperRiskGate
 from pmrp.paper.execution import PaperFillPlanner
 from pmrp.paper.lifecycle import PaperOrderLifecycle
 from pmrp.paper.workflow import PaperExecutionWorkflow
@@ -86,6 +87,7 @@ from pmrp.schemas.portfolio import (
     SettlementStatus,
 )
 from pmrp.schemas.risk import KillSwitchScope, KillSwitchState, RiskDecision, RiskRuleResult
+from pmrp.simulation.errors import SimulationInputError
 from pmrp.simulation.fee_models import FeeRule, FeeTableModel
 from pmrp.storage import (
     SqlAlchemyPortfolioUnitOfWork,
@@ -4492,10 +4494,17 @@ async def _assert_atomic_paper_execution_workflow() -> None:
         asks=(OrderBookLevel(price="0.4", quantity="1"), OrderBookLevel(price="0.5", quantity="2")),
     )
 
-    class TestApprovalGate:
-        async def check(self, event: RiskApprovedEvent) -> None:
-            assert event == approval
-
+    gate = PaperRiskGate(
+        PaperExecutionScope(
+            order.exchange,
+            ExchangeId("xchg_kalshi"),
+            account,
+            order.strategy_id,
+            order.market_id,
+            order.contract_id,
+            order.outcome_id,
+        )
+    )
     workflow = PaperExecutionWorkflow(
         transaction,
         PaperFillPlanner(
@@ -4508,7 +4517,7 @@ async def _assert_atomic_paper_execution_workflow() -> None:
         ),
         PaperOrderLifecycle(factory),
         FillAccountingWorkflow(transaction, PortfolioEventFactory(factory), clock),
-        TestApprovalGate(),
+        gate,
     )
     plan = workflow.planner.plan(order, book, claimed_plan=None)
     keys = tuple(
@@ -4547,6 +4556,36 @@ async def _assert_atomic_paper_execution_workflow() -> None:
                     total=Decimal(10),
                     captured_at=order.approved_at,
                 )
+            )
+            await unit.commit()
+
+        with pytest.raises(SimulationInputError, match="requires a persisted risk approval"):
+            await workflow.execute(approval, book)
+        switch = KillSwitchState(
+            kill_switch_id="kill_atomic_paper_account",
+            scope=KillSwitchScope.ACCOUNT,
+            scope_id=str(account),
+            active=True,
+            activated_at=now,
+            activated_by="test_operator",
+            activation_reason="exercise the production paper gate",
+            version=0,
+        )
+        async with transaction() as unit:
+            await unit.canonical_events.add_event(approval)
+            await unit.kill_switches.add(switch)
+            await unit.commit()
+        with pytest.raises(
+            SimulationInputError, match="durable kill switch blocks paper execution"
+        ):
+            await workflow.execute(approval, book)
+        async with transaction() as unit:
+            assert await unit.orders.get(order.order_id) is None
+            await unit.kill_switches.release(
+                switch.kill_switch_id,
+                released_at=now + timedelta(seconds=1),
+                released_by="test_operator",
+                release_reason="resume authorized paper execution test",
             )
             await unit.commit()
 
@@ -4640,11 +4679,9 @@ async def _assert_atomic_paper_execution_workflow() -> None:
             ),
             approved_order=rival_order,
         )
-
-        class RivalGate:
-            async def check(self, event: RiskApprovedEvent) -> None:
-                assert event == rival
-                assert replay_clock.now() == later
+        async with transaction() as unit:
+            await unit.canonical_events.add_event(rival)
+            await unit.commit()
 
         competing = replace(
             workflow,
@@ -4662,7 +4699,6 @@ async def _assert_atomic_paper_execution_workflow() -> None:
                     )
                 ),
             ),
-            gate=RivalGate(),
         )
         async with asyncio.TaskGroup() as tasks, transaction() as holder:
             assert await lock_cash(

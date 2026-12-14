@@ -1,6 +1,9 @@
 """Paper fill planning stays deterministic and fail-closed."""
 
 import ast
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, Inexact, localcontext
@@ -18,6 +21,7 @@ from pmrp.events import (
     default_event_type_registry,
 )
 from pmrp.paper import PaperFillPlanner
+from pmrp.paper.authorization import PaperExecutionScope, PaperRiskGate
 from pmrp.paper.lifecycle import PaperOrderLifecycle
 from pmrp.paper.workflow import PaperExecutionWorkflow
 from pmrp.portfolio import PortfolioProjectionError
@@ -35,7 +39,14 @@ from pmrp.schemas.events import (
     OrderPartiallyFilledEvent,
     RiskApprovedEvent,
 )
-from pmrp.schemas.identifiers import AccountId
+from pmrp.schemas.identifiers import (
+    AccountId,
+    ContractId,
+    ExchangeId,
+    MarketId,
+    OutcomeId,
+    StrategyId,
+)
 from pmrp.schemas.market_data import OrderBookLevel, OrderBookSnapshot
 from pmrp.schemas.orders import ApprovedOrder
 from pmrp.schemas.portfolio import CashBalance
@@ -333,6 +344,101 @@ async def test_paper_workflow_does_not_post_when_the_concurrent_claim_loses() ->
     unit.commit.assert_not_awaited()
 
 
+async def test_paper_risk_permit_checks_persisted_approval_and_matching_kill_switch_scopes() -> (
+    None
+):
+    gate, unit, approval = _authorization()
+    async with gate.authorize(approval, unit):
+        unit.canonical_events.matches_risk_approval.assert_awaited_once_with(approval)
+        unit.kill_switches.lock_paper_execution_clear.assert_awaited_once_with(
+            account_id=approval.approved_order.account_id,
+            exchange_id=ExchangeId("xchg_kalshi"),
+            market_id=approval.approved_order.market_id,
+            strategy_id=approval.approved_order.strategy_id,
+        )
+
+
+async def test_paper_risk_permit_rejects_wrong_scope_missing_approval_and_kill_switch() -> None:
+    gate, unit, approval = _authorization()
+    foreign = _approved_event(_order(account_id=AccountId("acct_foreign")), _event_factory())
+    with pytest.raises(SimulationInputError, match="outside the paper session scope"):
+        async with gate.authorize(foreign, unit):
+            pytest.fail("wrong account was authorized")
+    unit.canonical_events.matches_risk_approval.assert_not_awaited()
+
+    unit.canonical_events.matches_risk_approval.return_value = False
+    with pytest.raises(SimulationInputError, match="persisted risk approval"):
+        async with gate.authorize(approval, unit):
+            pytest.fail("unrecorded approval was authorized")
+    unit.kill_switches.lock_paper_execution_clear.assert_not_awaited()
+
+    unit.canonical_events.matches_risk_approval.return_value = True
+    unit.kill_switches.lock_paper_execution_clear.return_value = False
+    with pytest.raises(SimulationInputError, match="durable kill switch"):
+        async with gate.authorize(approval, unit):
+            pytest.fail("kill-switched order was authorized")
+
+
+async def test_paper_stop_waits_for_the_active_permit_and_refuses_new_ones() -> None:
+    gate, unit, approval = _authorization()
+    stopping = asyncio.Event()
+
+    async def stop() -> None:
+        stopping.set()
+        await gate.stop()
+
+    async with asyncio.TaskGroup() as group:
+        async with gate.authorize(approval, unit):
+            stopped = group.create_task(stop())
+            await asyncio.wait_for(stopping.wait(), timeout=1)
+            assert not stopped.done()
+            with pytest.raises(SimulationInputError, match="session is stopping"):
+                async with gate.authorize(approval, unit):
+                    pytest.fail("stopping gate accepted new risk")
+        await asyncio.wait_for(stopped, timeout=1)
+
+
+async def test_paper_stop_denies_permit_when_requested_during_control_query() -> None:
+    gate, unit, approval = _authorization()
+    querying, release = asyncio.Event(), asyncio.Event()
+
+    async def query(**_: object) -> bool:
+        querying.set()
+        await release.wait()
+        return True
+
+    async def authorize() -> None:
+        with pytest.raises(SimulationInputError, match="session is stopping"):
+            async with gate.authorize(approval, unit):
+                pytest.fail("gate granted a pending permit after stop")
+
+    async def stop() -> None:
+        release.set()
+        await gate.stop()
+
+    unit.kill_switches.lock_paper_execution_clear.side_effect = query
+    async with asyncio.TaskGroup() as group:
+        group.create_task(authorize())
+        await asyncio.wait_for(querying.wait(), timeout=1)
+        group.create_task(stop())
+
+
+def _authorization() -> tuple[PaperRiskGate, MagicMock, RiskApprovedEvent]:
+    scope = PaperExecutionScope(
+        "kalshi",
+        ExchangeId("xchg_kalshi"),
+        ACCOUNT,
+        StrategyId("strat_paper_test"),
+        MarketId("mkt_paper_test"),
+        ContractId("ctr_paper_test"),
+        OutcomeId("out_yes"),
+    )
+    unit = MagicMock()
+    unit.canonical_events.matches_risk_approval = AsyncMock(return_value=True)
+    unit.kill_switches.lock_paper_execution_clear = AsyncMock(return_value=True)
+    return PaperRiskGate(scope), unit, _approved_event(_order(), _event_factory())
+
+
 def _paper_workflow(
     *, available: Decimal = Decimal("100")
 ) -> tuple[PaperExecutionWorkflow, MagicMock, MagicMock, MagicMock, RiskApprovedEvent]:
@@ -360,6 +466,22 @@ def _paper_workflow(
     unit.commit = AsyncMock()
     gate = MagicMock()
     gate.check = AsyncMock()
+
+    @asynccontextmanager
+    async def authorize(event: RiskApprovedEvent, transaction: object) -> AsyncIterator[None]:
+        assert transaction is unit
+        await gate.check(event)
+        gate.active = True
+        try:
+            yield
+        finally:
+            gate.active = False
+
+    async def commit() -> None:
+        assert gate.active is True
+
+    gate.authorize = authorize
+    unit.commit.side_effect = commit
     accounting = MagicMock()
     accounting.apply_in_transaction = AsyncMock()
     return (
