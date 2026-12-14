@@ -253,6 +253,7 @@ class PolymarketWebSocketConnection:
         self._subscription: PolymarketWebSocketSubscriptionState | None = None
         self._closed = False
         self._capture_failed = False
+        self._receiving = False
 
     @property
     def operation_timeout_seconds(self) -> int:
@@ -319,12 +320,25 @@ class PolymarketWebSocketConnection:
         )
 
     async def receive_next_frame(self) -> PolymarketWebSocketParsedFrame:
+        if self._receiving:
+            raise AdapterProtocolError(
+                "Polymarket WebSocket does not allow overlapping reads",
+                exchange="polymarket",
+                endpoint_category=AdapterEndpointCategory.STREAM,
+            )
         if self._closed or self._capture_failed:
             raise AdapterProtocolError(
                 "Polymarket WebSocket requires a new connection after close or capture failure",
                 exchange="polymarket",
                 endpoint_category=AdapterEndpointCategory.STREAM,
             )
+        self._receiving = True
+        try:
+            return await self._receive_frame()
+        finally:
+            self._receiving = False
+
+    async def _receive_frame(self) -> PolymarketWebSocketParsedFrame:
         frame_text = await self._transport.receive_text(
             timeout_seconds=self._operation_timeout_seconds
         )

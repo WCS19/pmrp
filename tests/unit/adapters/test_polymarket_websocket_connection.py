@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from base64 import b64decode
 from collections.abc import Mapping, Sequence
@@ -94,6 +95,34 @@ async def test_frame_capture_failure_prevents_use_of_unarchived_data() -> None:
         await connection.receive_next_frame()
     assert len(transport.received_timeouts) == 1
     assert transport.sent_texts == []
+
+
+async def test_overlapping_read_cannot_consume_a_frame_during_capture() -> None:
+    archiving, release = asyncio.Event(), asyncio.Event()
+    transport = FakePolymarketWebSocketTransport(["PONG", "PONG"])
+
+    async def archive(frame: str) -> None:
+        archiving.set()
+        await release.wait()
+        raise RuntimeError("archive unavailable")
+
+    connection = PolymarketWebSocketConnection(transport=transport, record_frame=archive)
+
+    async def read() -> None:
+        with pytest.raises(RuntimeError, match="archive unavailable"):
+            await connection.receive_next_frame()
+
+    async with asyncio.TaskGroup() as group:
+        group.create_task(read())
+        await asyncio.wait_for(archiving.wait(), timeout=1)
+        try:
+            with pytest.raises(AdapterProtocolError, match="does not allow overlapping reads"):
+                await connection.receive_next_frame()
+        finally:
+            release.set()
+    assert len(transport.received_timeouts) == 1
+    with pytest.raises(AdapterProtocolError, match="requires a new connection"):
+        await connection.receive_next_frame()
 
 
 class FakePolymarketWebSocketTransport:
