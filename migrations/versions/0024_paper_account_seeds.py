@@ -6,7 +6,9 @@ Create Date: 2026-12-14
 
 Lock risk: low; adds an empty table in pmrp_portfolio.
 Expected runtime: under one second on PostgreSQL.
-Rollback plan: drop the paper-account seed table; callers must stop first.
+Rollback plan: drop only an empty claims table. Once funded, use a forward fix
+or restore a consistent database backup; keeping the ledger but dropping the
+claims would allow duplicate opening funds.
 Backfill plan: not applicable; table starts empty.
 """
 
@@ -58,6 +60,18 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """Drop simulated-account seed claims."""
+    """Drop the table only if no durable opening-funds claims would be lost."""
 
+    op.execute("LOCK TABLE pmrp_portfolio.paper_account_seeds IN ACCESS EXCLUSIVE MODE")
+    op.execute(
+        """
+        DO $$
+        BEGIN
+            IF EXISTS (SELECT 1 FROM pmrp_portfolio.paper_account_seeds) THEN
+                RAISE EXCEPTION 'cannot downgrade while paper opening-funds claims exist';
+            END IF;
+        END
+        $$;
+        """
+    )
     op.drop_table(TABLE_NAME, schema=SCHEMA_NAME)

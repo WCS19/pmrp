@@ -15,7 +15,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import bindparam, select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from pmrp.clock import FrozenClock, ReplayClock
@@ -439,7 +439,14 @@ def test_migrations_upgrade_downgrade_and_reupgrade_empty_database() -> None:
     asyncio.run(_assert_v2_wide_fill_journal_round_trips())
     asyncio.run(_assert_atomic_fill_accounting_workflow())
     asyncio.run(_assert_atomic_paper_execution_workflow())
-    asyncio.run(_assert_paper_account_opening_funds())
+    try:
+        asyncio.run(_assert_paper_account_opening_funds())
+        with pytest.raises(
+            DBAPIError, match="cannot downgrade while paper opening-funds claims exist"
+        ):
+            command.downgrade(alembic_config, "0023_position_carrying_cost")
+    finally:
+        asyncio.run(_clear_paper_seed_migration_fixture())
     asyncio.run(_assert_audited_position_backfill())
     asyncio.run(_assert_atomic_settlement_accounting_workflow())
     assert asyncio.run(_pnl_settlements_state()) == (
@@ -4430,6 +4437,14 @@ async def _assert_paper_account_opening_funds() -> None:
     seed = PaperAccountSeed(
         ExchangeName.KALSHI, AccountId("acct_opening_funds"), Money(amount="100.25", currency="USD")
     )
+    append_outbox = OutboxMessageRepository.add_events
+
+    async def append_then_fail(
+        repository: OutboxMessageRepository, events: Iterable[CanonicalEventContract]
+    ) -> None:
+        await append_outbox(repository, events)
+        raise RuntimeError("opening funds outbox failed")
+
     try:
         async with sessions.begin() as session:
             session.add(
@@ -4439,6 +4454,20 @@ async def _assert_paper_account_opening_funds() -> None:
                     environment="paper",
                     enabled=True,
                 )
+            )
+        with (
+            patch.object(OutboxMessageRepository, "add_events", append_then_fail),
+            pytest.raises(RuntimeError, match="opening funds outbox failed"),
+        ):
+            await bootstrap.open(seed)
+        async with transaction() as unit:
+            assert (
+                await unit.cash_balances.get_by_account_currency(
+                    exchange=seed.exchange.value,
+                    account_id=seed.account_id,
+                    currency=seed.opening_funds.currency,
+                )
+                is None
             )
         async with asyncio.TaskGroup() as group:
             first = group.create_task(bootstrap.open(seed))
@@ -4454,6 +4483,18 @@ async def _assert_paper_account_opening_funds() -> None:
             assert entry is not None
             assert len(entry.lines) == 2
             assert sum(line.amount for line in entry.lines) == 0
+    finally:
+        await engine.dispose()
+
+
+async def _clear_paper_seed_migration_fixture() -> None:
+    engine = create_database_engine(database_config_from_environment(os.environ, fallback_url=None))
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text("DELETE FROM pmrp_portfolio.paper_account_seeds WHERE account_id = :account"),
+                {"account": "acct_opening_funds"},
+            )
     finally:
         await engine.dispose()
 
