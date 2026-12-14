@@ -59,6 +59,10 @@ class RiskEventFactory:
                 or book.contract_id != intent.contract_id
                 or book.exchange != input_snapshot.exchange
                 or book.received_at > input_snapshot.captured_at
+                or (
+                    book.exchange_occurred_at is not None
+                    and book.exchange_occurred_at > input_snapshot.captured_at
+                )
                 or source_book.envelope.correlation_id != intent.correlation_id
             ):
                 raise RiskInputError("risk source book does not match the intent and snapshot")
@@ -130,6 +134,10 @@ class RiskEventFactory:
     ) -> RiskRejectedEvent:
         """Build the event that records a rejected risk decision."""
 
+        if request is not None:
+            if intent is not None and intent != request.intent:
+                raise RiskInputError("rejection intent does not match the risk check request")
+            intent = request.intent
         if intent is not None:
             _validate_decision_intent_lineage(decision, intent)
         causation_id, attributes = _decision_request_lineage(request, decision)
@@ -237,6 +245,8 @@ def _decision_request_lineage(
     _validate_decision_intent_lineage(decision, request.intent)
     if decision.input_snapshot_id != request.input_snapshot.risk_input_snapshot_id:
         raise RiskInputError("risk decision does not match the check request snapshot")
+    if decision.evaluated_at < request.input_snapshot.captured_at:
+        raise RiskInputError("risk decision predates the check request snapshot")
     attributes = {
         key: request.envelope.attributes[key]
         for key in (MARKET_DATA_EVENT_ID_ATTRIBUTE, MARKET_DATA_SNAPSHOT_HASH_ATTRIBUTE)

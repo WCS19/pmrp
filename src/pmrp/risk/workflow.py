@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import timedelta
 from typing import Protocol, runtime_checkable
 
-from pmrp.risk.context import RiskContext
+from pmrp.risk.context import RiskBooleanState, RiskContext
+from pmrp.risk.errors import RiskInputError
 from pmrp.risk.events import RiskEvaluationCanonicalEvent, RiskEventFactory
 from pmrp.risk.service import (
     RiskApprovedOrderRequest,
@@ -107,14 +109,12 @@ class RiskEvaluationEventWorkflow:
         *,
         approved_order_request: RiskApprovedOrderRequest | None = None,
         reservation_request: RiskCapitalReservationRequest | None = None,
-        source_book: OrderBookSnapshotEvent | None = None,
     ) -> RiskEvaluationEventResult:
         """Run risk evaluation and return its canonical event contracts."""
 
         check_requested_event = self.event_factory.build_check_requested_event(
             intent,
             input_snapshot,
-            source_book=source_book,
         )
         result = await self.service.evaluate_and_persist_result(
             intent,
@@ -147,6 +147,8 @@ class RiskEvaluationEventWorkflow:
             input_snapshot,
             source_book=source_book,
         )
+        if source_book is not None:
+            context = _context_with_source_book(context, input_snapshot, source_book)
         event_result: RiskEvaluationEventResult | None = None
 
         async def persist_events_before_commit(
@@ -211,3 +213,23 @@ def _require_event_unit_of_work(
         msg = "risk event workflow requires canonical_events and outbox_messages stores"
         raise TypeError(msg)
     return unit_of_work
+
+
+def _context_with_source_book(
+    context: RiskContext, snapshot: RiskInputSnapshot, source: OrderBookSnapshotEvent
+) -> RiskContext:
+    book = source.snapshot
+    observed_at = min(book.received_at, book.exchange_occurred_at or book.received_at)
+    age_ms = (snapshot.captured_at - observed_at) // timedelta(milliseconds=1)
+    if context.evaluated_at < snapshot.captured_at or snapshot.market_data_age_ms != age_ms:
+        raise RiskInputError("risk snapshot time or market data age does not match its evidence")
+    crossed = bool(book.bids and book.asks and book.bids[0].price >= book.asks[0].price)
+    return replace(
+        context,
+        market_data_fresh={
+            **context.market_data_fresh,
+            book.market_id: RiskBooleanState(
+                value=book.is_valid and not crossed, observed_at=observed_at
+            ),
+        },
+    )
