@@ -17,6 +17,7 @@ dependencies = [
   "asyncpg>=0.30.0",
   "pydantic>=2.11.7",
   "sqlalchemy[asyncio]>=2.0.41",
+  "websockets>=15,<18",
 ]
 
 [dependency-groups]
