@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
+from sqlalchemy import Select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.sql import ClauseElement
@@ -146,6 +147,23 @@ async def test_repository_get_by_account_currency_record_returns_version() -> No
     )
 
     assert result == cash_balance_record_from_row(row)
+
+
+@pytest.mark.asyncio
+async def test_repository_lock_refreshes_the_balance_from_postgres() -> None:
+    balance = _balance()
+    session = _FakeSession(results=(cash_balance_to_row(balance),))
+    repository = CashBalanceRepository(session)  # type: ignore[arg-type]
+
+    result = await repository.get_by_account_currency_for_update(
+        exchange=balance.exchange, account_id=balance.account_id, currency=balance.currency
+    )
+
+    assert result == balance
+    statement = session.statements[0]
+    assert isinstance(statement, Select)
+    assert _compile(statement).endswith("FOR UPDATE")
+    assert statement.get_execution_options()["populate_existing"] is True
 
 
 @pytest.mark.asyncio

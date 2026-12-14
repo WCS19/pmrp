@@ -130,7 +130,14 @@ class PaperOrderLifecycle:
                     "paper plan quantities do not account for the order",
                     reason_code="paper_plan_quantity_invalid",
                 )
-            for status in (OrderStatus.CREATED, OrderStatus.RISK_PENDING, OrderStatus.APPROVED):
+            advance(
+                OrderStatus.CREATED,
+                approved.approved_at,
+                parent,
+                "paper_approval_evidence",
+                canonical_sha256(approval),
+            )
+            for status in (OrderStatus.RISK_PENDING, OrderStatus.APPROVED):
                 advance(status, approved.approved_at, parent)
             for status in (OrderStatus.SUBMITTING, OrderStatus.SUBMITTED, OrderStatus.ACCEPTED):
                 advance(status, evaluated, parent)

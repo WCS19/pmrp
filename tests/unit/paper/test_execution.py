@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal, Inexact, localcontext
 from pathlib import Path
 from typing import cast
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -18,6 +19,7 @@ from pmrp.events import (
 )
 from pmrp.paper import PaperFillPlanner
 from pmrp.paper.lifecycle import PaperOrderLifecycle
+from pmrp.paper.workflow import PaperExecutionWorkflow
 from pmrp.portfolio import PortfolioProjectionError
 from pmrp.schemas.enums import (
     LiquidityRole,
@@ -36,6 +38,7 @@ from pmrp.schemas.events import (
 from pmrp.schemas.identifiers import AccountId
 from pmrp.schemas.market_data import OrderBookLevel, OrderBookSnapshot
 from pmrp.schemas.orders import ApprovedOrder
+from pmrp.schemas.portfolio import CashBalance
 from pmrp.schemas.risk import RiskDecision, RiskRuleResult
 from pmrp.simulation.errors import SimulationInputError
 from pmrp.simulation.fee_models import FeeRule, FeeTableModel
@@ -266,6 +269,108 @@ def test_paper_package_never_imports_adapter_or_network_boundaries() -> None:
                 not name.startswith(("pmrp.adapters", "pmrp.execution", "httpx", "websockets"))
                 for name in imports
             ), path.name
+
+
+async def test_paper_workflow_posts_each_winning_fill_and_reuses_the_original_order() -> None:
+    workflow, unit, accounting, gate, approval = _paper_workflow()
+    original = await workflow.execute(approval, _book())
+    assert original.applied
+    assert original.order.status is OrderStatus.CANCELLED
+    unit.orders.get.return_value = original.order
+    unit.orders.list_history.return_value = unit.orders.claim.await_args.args[1]
+    replay = await workflow.execute(approval, _book(is_valid=False))
+    assert not replay.applied
+    assert replay.order == original.order
+    assert accounting.apply_in_transaction.await_count == 2
+    assert (
+        unit.canonical_events.add_events.await_count
+        == unit.outbox_messages.add_events.await_count
+        == 2
+    )
+    gate.check.assert_awaited_once_with(approval)
+    unit.orders.claim.assert_awaited_once()
+    unit.commit.assert_awaited_once()
+    for call in accounting.apply_in_transaction.await_args_list:
+        assert call.args[0] is unit
+        assert call.kwargs["require_cash_balance"]
+
+    changed = approval.model_copy(
+        update={
+            "approved_order": approval.approved_order.model_copy(
+                update={"idempotency_key": "changed-key"}
+            )
+        }
+    )
+    with pytest.raises(SimulationInputError, match="does not match the paper approval"):
+        await workflow.execute(changed, _book())
+    unit.commit.assert_awaited_once()
+
+
+async def test_paper_workflow_refuses_stop_signal_and_overdrawn_cash() -> None:
+    workflow, unit, accounting, gate, approval = _paper_workflow(available=Decimal("1"))
+    gate.check.side_effect = SimulationInputError("held", reason_code="paper_trading_held")
+    with pytest.raises(SimulationInputError, match="held"):
+        await workflow.execute(approval, _book())
+    unit.orders.claim.assert_not_awaited()
+    gate.check.side_effect = None
+    with pytest.raises(SimulationInputError, match="overdraw available cash"):
+        await workflow.execute(approval, _book())
+    accounting.apply_in_transaction.assert_not_awaited()
+    unit.canonical_events.add_events.assert_not_awaited()
+    unit.commit.assert_not_awaited()
+
+
+async def test_paper_workflow_does_not_post_when_the_concurrent_claim_loses() -> None:
+    workflow, unit, accounting, _, approval = _paper_workflow()
+    outcome = workflow.lifecycle.project(approval, _book(), planner=workflow.planner)
+    unit.orders.get.side_effect = [None, None, outcome.order]
+    unit.orders.claim.return_value = False
+    unit.orders.list_history.return_value = outcome.transitions
+    replay = await workflow.execute(approval, _book())
+    assert not replay.applied
+    assert replay.order == outcome.order
+    accounting.apply_in_transaction.assert_not_awaited()
+    unit.commit.assert_not_awaited()
+
+
+def _paper_workflow(
+    *, available: Decimal = Decimal("100")
+) -> tuple[PaperExecutionWorkflow, MagicMock, MagicMock, MagicMock, RiskApprovedEvent]:
+    factory = _event_factory()
+    approval = _approved_event(_order(), factory)
+    unit = MagicMock()
+    unit.__aenter__.return_value = unit
+    unit.orders.get = AsyncMock(return_value=None)
+    unit.orders.claim = AsyncMock(return_value=True)
+    unit.orders.list_history = AsyncMock(return_value=())
+    unit.cash_balances.get_by_account_currency_for_update = AsyncMock(
+        return_value=CashBalance(
+            balance_id="cash_paper_test",
+            exchange="kalshi",
+            account_id=ACCOUNT,
+            currency="USD",
+            available=available,
+            reserved=Decimal(0),
+            total=available,
+            captured_at=NOW,
+        )
+    )
+    unit.canonical_events.add_events = AsyncMock()
+    unit.outbox_messages.add_events = AsyncMock()
+    unit.commit = AsyncMock()
+    gate = MagicMock()
+    gate.check = AsyncMock()
+    accounting = MagicMock()
+    accounting.apply_in_transaction = AsyncMock()
+    return (
+        PaperExecutionWorkflow(
+            lambda: unit, _planner(), PaperOrderLifecycle(factory), accounting, gate
+        ),
+        unit,
+        accounting,
+        gate,
+        approval,
+    )
 
 
 def _planner() -> PaperFillPlanner:

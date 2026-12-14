@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Iterable, Mapping
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -17,12 +18,15 @@ from sqlalchemy import bindparam, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from pmrp.clock import FrozenClock
+from pmrp.clock import FrozenClock, ReplayClock
 from pmrp.events import (
     DeterministicEventIdentifierGenerator,
     EventFactory,
     default_event_type_registry,
 )
+from pmrp.paper.execution import PaperFillPlanner
+from pmrp.paper.lifecycle import PaperOrderLifecycle
+from pmrp.paper.workflow import PaperExecutionWorkflow
 from pmrp.portfolio import (
     ACCOUNT_POSITION_COST,
     ACCOUNT_REALIZED_TRADING_PNL,
@@ -48,10 +52,19 @@ from pmrp.risk import (
     RiskContext,
     RiskReconciliationHealthState,
 )
-from pmrp.schemas.enums import LiquidityRole, OrderStatus, OrderType, Side, TimeInForce
+from pmrp.schemas.enums import (
+    LiquidityRole,
+    OrderStatus,
+    OrderType,
+    RiskDecisionStatus,
+    Side,
+    TimeInForce,
+)
+from pmrp.schemas.events import RISK_APPROVED_EVENT_TYPE, RiskApprovedEvent
 from pmrp.schemas.identifiers import AccountId, ContractId, EventId, FillId
+from pmrp.schemas.market_data import OrderBookLevel, OrderBookSnapshot
 from pmrp.schemas.numeric import Money
-from pmrp.schemas.orders import Fill, Order, OrderIntent, OrderStateTransition
+from pmrp.schemas.orders import ApprovedOrder, Fill, Order, OrderIntent, OrderStateTransition
 from pmrp.schemas.portfolio import (
     EXACT_JOURNAL_PNL_ATTRIBUTION_VERSION,
     CashBalance,
@@ -64,6 +77,8 @@ from pmrp.schemas.portfolio import (
     Settlement,
     SettlementStatus,
 )
+from pmrp.schemas.risk import RiskDecision, RiskRuleResult
+from pmrp.simulation.fee_models import FeeRule, FeeTableModel
 from pmrp.storage import (
     SqlAlchemyPortfolioUnitOfWork,
     create_database_engine,
@@ -79,6 +94,7 @@ from pmrp.storage.errors import (
 from pmrp.storage.models import FillRow
 from pmrp.storage.repositories import (
     CanonicalEventContract,
+    CashBalanceRepository,
     FillIdRepository,
     FillRecord,
     FillRepository,
@@ -409,6 +425,7 @@ def test_migrations_upgrade_downgrade_and_reupgrade_empty_database() -> None:
     asyncio.run(_assert_v2_fill_journal_clears_cost())
     asyncio.run(_assert_v2_wide_fill_journal_round_trips())
     asyncio.run(_assert_atomic_fill_accounting_workflow())
+    asyncio.run(_assert_atomic_paper_execution_workflow())
     asyncio.run(_assert_audited_position_backfill())
     asyncio.run(_assert_atomic_settlement_accounting_workflow())
     assert asyncio.run(_pnl_settlements_state()) == (
@@ -4380,6 +4397,282 @@ async def _assert_v2_wide_fill_journal_round_trips() -> None:
             await session.commit()
         async with session_factory() as session:
             assert await JournalEntryRepository(session).get(entry.journal_entry_id) == entry
+    finally:
+        await engine.dispose()
+
+
+async def _assert_atomic_paper_execution_workflow() -> None:
+    engine = create_database_engine(database_config_from_environment(os.environ, fallback_url=None))
+    sessions = create_session_factory(engine)
+
+    def transaction() -> SqlAlchemyPortfolioUnitOfWork:
+        return SqlAlchemyPortfolioUnitOfWork(session_factory=sessions)
+
+    template = _repository_fill("paper")
+    now = template.received_at
+    account = AccountId("acct_atomic_paper")
+    clock = FrozenClock(now)
+    factory = EventFactory(
+        clock=clock,
+        registry=default_event_type_registry(),
+        identifier_generator=DeterministicEventIdentifierGenerator(event_counter=700),
+    )
+    order = ApprovedOrder(
+        order_id="ord_atomic_paper",
+        intent_id="intent_atomic_paper",
+        strategy_id="strat_atomic_paper",
+        risk_decision_id="risk_atomic_paper",
+        exchange=template.exchange,
+        account_id=account,
+        market_id=template.market_id,
+        contract_id=template.contract_id,
+        outcome_id=template.outcome_id,
+        side=Side.BUY,
+        quantity=Decimal(3),
+        limit_price=Decimal("0.5"),
+        order_type=OrderType.LIMIT,
+        time_in_force=TimeInForce.IOC,
+        approved_at=now - timedelta(seconds=1),
+        post_only=False,
+        reduce_only=False,
+        client_order_id="client_atomic_paper",
+        idempotency_key="atomic-paper-integration",
+        correlation_id="corr_atomic_paper",
+    )
+    approval = RiskApprovedEvent(
+        envelope=factory.create_envelope(
+            event_type=RISK_APPROVED_EVENT_TYPE,
+            producer="risk",
+            occurred_at=order.approved_at,
+            exchange=order.exchange,
+            account_id=account,
+            market_id=order.market_id,
+            strategy_id=order.strategy_id,
+            order_id=order.order_id,
+            correlation_id=order.correlation_id,
+        ),
+        decision=RiskDecision(
+            risk_decision_id=order.risk_decision_id,
+            intent_id=order.intent_id,
+            status=RiskDecisionStatus.APPROVED,
+            evaluated_at=order.approved_at,
+            input_snapshot_id="snapshot_atomic_paper",
+            rule_results=(
+                RiskRuleResult(
+                    rule_id="rule_atomic_paper",
+                    rule_version="1",
+                    passed=True,
+                    reason_code="atomic_paper_passed",
+                    evaluated_at=order.approved_at,
+                ),
+            ),
+            approved_quantity=order.quantity,
+            approved_limit_price=order.limit_price,
+            configuration_hash="config-atomic-paper",
+            correlation_id=order.correlation_id,
+        ),
+        approved_order=order,
+    )
+    book = OrderBookSnapshot(
+        market_id=order.market_id,
+        contract_id=order.contract_id,
+        exchange=order.exchange,
+        received_at=now,
+        bids=(OrderBookLevel(price="0.3", quantity="1"),),
+        asks=(OrderBookLevel(price="0.4", quantity="1"), OrderBookLevel(price="0.5", quantity="2")),
+    )
+
+    class TestApprovalGate:
+        async def check(self, event: RiskApprovedEvent) -> None:
+            assert event == approval
+
+    workflow = PaperExecutionWorkflow(
+        transaction,
+        PaperFillPlanner(
+            clock=clock,
+            exchange=order.exchange,
+            account_id=account,
+            currency="USD",
+            max_book_age=timedelta(seconds=5),
+            fee_model=FeeTableModel.from_rules(FeeRule(order.exchange, LiquidityRole.TAKER)),
+        ),
+        PaperOrderLifecycle(factory),
+        FillAccountingWorkflow(transaction, PortfolioEventFactory(factory), clock),
+        TestApprovalGate(),
+    )
+    plan = workflow.planner.plan(order, book, claimed_plan=None)
+    keys = tuple(
+        {
+            "exchange": fill.exchange,
+            "account_id": account,
+            "exchange_fill_id": fill.exchange_fill_id,
+        }
+        for fill in plan.fills
+    )
+    append_outbox = OutboxMessageRepository.add_events
+    position_key = {
+        "exchange": order.exchange,
+        "account_id": account,
+        "contract_id": order.contract_id,
+    }
+
+    async def fail_on_last_fill(
+        repository: OutboxMessageRepository, events: Iterable[CanonicalEventContract]
+    ) -> None:
+        batch = tuple(events)
+        await append_outbox(repository, batch)
+        if any(getattr(event, "fill", None) == plan.fills[-1] for event in batch):
+            raise RuntimeError("second paper fill outbox failed")
+
+    try:
+        async with transaction() as unit:
+            await unit.cash_balances.add(
+                CashBalance(
+                    balance_id="cash_atomic_paper",
+                    exchange=order.exchange,
+                    account_id=account,
+                    currency="USD",
+                    available=Decimal(10),
+                    reserved=Decimal(0),
+                    total=Decimal(10),
+                    captured_at=order.approved_at,
+                )
+            )
+            await unit.commit()
+
+        with (
+            patch.object(OutboxMessageRepository, "add_events", fail_on_last_fill),
+            pytest.raises(RuntimeError, match="second paper fill outbox failed"),
+        ):
+            await workflow.execute(approval, book)
+
+        async with transaction() as unit:
+            assert await unit.orders.get(order.order_id) is None
+            assert not await unit.orders.list_history(order.order_id)
+            assert await unit.positions.get_by_contract(**position_key) is None
+            for key in keys:
+                assert await unit.fills.get_by_exchange_key(**key) is None
+            cash = await unit.cash_balances.get("cash_atomic_paper")
+            assert cash is not None
+            assert cash.available == Decimal(10)
+
+        success = await workflow.execute(approval, book)
+        duplicate = await workflow.execute(approval, book.model_copy(update={"is_valid": False}))
+        assert success.applied
+        assert not duplicate.applied
+        assert success.order == duplicate.order
+        assert success.order.status is OrderStatus.FILLED
+        async with transaction() as unit:
+            assert await unit.orders.get(order.order_id) == success.order
+            history = await unit.orders.list_history(order.order_id)
+            assert tuple(step.current_status for step in history[-2:]) == (
+                OrderStatus.PARTIALLY_FILLED,
+                OrderStatus.FILLED,
+            )
+            cash = await unit.cash_balances.get("cash_atomic_paper")
+            assert cash is not None
+            assert cash.available == Decimal("8.6")
+            position = await unit.positions.get_by_contract(**position_key)
+            assert isinstance(position, PositionV2)
+            assert position.quantity == Decimal(3)
+            assert position.carrying_cost.amount == Decimal("1.4")
+            for fill, key in zip(plan.fills, keys, strict=True):
+                record = await unit.fills.get_by_exchange_key(**key)
+                assert record is not None
+                assert record.fill == fill
+                assert await unit.journal_entries.get_by_source_event(record.source_event_id)
+
+        lock_attempted = asyncio.Event()
+        lock_cash = CashBalanceRepository.get_by_account_currency_for_update
+        later = now + timedelta(seconds=1)
+        replay_clock = ReplayClock(starts_at=now, ends_at=later)
+
+        async def observe_lock(
+            repository: CashBalanceRepository,
+            *,
+            exchange: str,
+            account_id: AccountId,
+            currency: str,
+        ) -> CashBalance | None:
+            lock_attempted.set()
+            return await lock_cash(
+                repository, exchange=exchange, account_id=account_id, currency=currency
+            )
+
+        rival_order = ApprovedOrder.model_validate(
+            {
+                **order.model_dump(),
+                "order_id": "ord_atomic_paper_rival",
+                "intent_id": "intent_atomic_paper_rival",
+                "risk_decision_id": "risk_atomic_paper_rival",
+                "client_order_id": "client_atomic_paper_rival",
+                "idempotency_key": "atomic-paper-rival",
+            }
+        )
+        rival = RiskApprovedEvent(
+            envelope=factory.create_envelope(
+                event_type=RISK_APPROVED_EVENT_TYPE,
+                producer="risk",
+                occurred_at=order.approved_at,
+                exchange=order.exchange,
+                account_id=account,
+                market_id=order.market_id,
+                strategy_id=order.strategy_id,
+                order_id=rival_order.order_id,
+                correlation_id=order.correlation_id,
+            ),
+            decision=RiskDecision.model_validate(
+                {
+                    **approval.decision.model_dump(),
+                    "intent_id": rival_order.intent_id,
+                    "risk_decision_id": rival_order.risk_decision_id,
+                }
+            ),
+            approved_order=rival_order,
+        )
+
+        class RivalGate:
+            async def check(self, event: RiskApprovedEvent) -> None:
+                assert event == rival
+                assert replay_clock.now() == later
+
+        competing = replace(
+            workflow,
+            planner=replace(workflow.planner, clock=replay_clock),
+            accounting=replace(
+                workflow.accounting,
+                clock=replay_clock,
+                event_factory=PortfolioEventFactory(
+                    EventFactory(
+                        clock=replay_clock,
+                        registry=default_event_type_registry(),
+                        identifier_generator=DeterministicEventIdentifierGenerator(
+                            event_counter=900
+                        ),
+                    )
+                ),
+            ),
+            gate=RivalGate(),
+        )
+        async with asyncio.TaskGroup() as tasks, transaction() as holder:
+            assert await lock_cash(
+                holder.cash_balances, exchange=order.exchange, account_id=account, currency="USD"
+            )
+            with patch.object(
+                CashBalanceRepository, "get_by_account_currency_for_update", observe_lock
+            ):
+                waiting_order = tasks.create_task(competing.execute(rival, book))
+                await asyncio.wait_for(lock_attempted.wait(), timeout=5)
+            replay_clock.advance_to(later)
+            current = await holder.cash_balances.get_record("cash_atomic_paper")
+            assert current is not None
+            await holder.cash_balances.save(
+                current.balance.model_copy(update={"captured_at": later}),
+                expected_version=current.aggregate_version,
+            )
+            await holder.commit()
+        assert waiting_order.result().applied
+        assert waiting_order.result().order.accepted_at == later
     finally:
         await engine.dispose()
 
