@@ -3,7 +3,7 @@
 import ast
 import asyncio
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, Inexact, localcontext
@@ -364,7 +364,7 @@ async def test_paper_risk_permit_checks_persisted_approval_and_matching_kill_swi
     None
 ):
     gate, unit, approval = _authorization()
-    async with gate.authorize(approval, unit):
+    async with _authorized(gate, approval, unit):
         unit.paper_accounts.lock_paper_account.assert_awaited_once_with(
             account_id=approval.approved_order.account_id, exchange=ExchangeName.KALSHI
         )
@@ -381,27 +381,27 @@ async def test_paper_risk_permit_rejects_wrong_scope_missing_approval_and_kill_s
     gate, unit, approval = _authorization()
     foreign = _approved_event(_order(account_id=AccountId("acct_foreign")), _event_factory())
     with pytest.raises(SimulationInputError, match="outside the paper session scope"):
-        async with gate.authorize(foreign, unit):
+        async with _authorized(gate, foreign, unit):
             pytest.fail("wrong account was authorized")
     unit.canonical_events.matches_risk_approval.assert_not_awaited()
 
     unit.paper_accounts.lock_paper_account.return_value = False
     with pytest.raises(SimulationInputError, match="enabled simulated account"):
-        async with gate.authorize(approval, unit):
+        async with _authorized(gate, approval, unit):
             pytest.fail("unregistered account was authorized")
     unit.canonical_events.matches_risk_approval.assert_not_awaited()
     unit.paper_accounts.lock_paper_account.return_value = True
 
     unit.canonical_events.matches_risk_approval.return_value = False
     with pytest.raises(SimulationInputError, match="persisted risk approval"):
-        async with gate.authorize(approval, unit):
+        async with _authorized(gate, approval, unit):
             pytest.fail("unrecorded approval was authorized")
     unit.kill_switches.lock_paper_execution_clear.assert_not_awaited()
 
     unit.canonical_events.matches_risk_approval.return_value = True
     unit.kill_switches.lock_paper_execution_clear.return_value = False
     with pytest.raises(SimulationInputError, match="durable kill switch"):
-        async with gate.authorize(approval, unit):
+        async with _authorized(gate, approval, unit):
             pytest.fail("kill-switched order was authorized")
 
 
@@ -414,12 +414,12 @@ async def test_paper_stop_waits_for_the_active_permit_and_refuses_new_ones() -> 
         await gate.stop()
 
     async with asyncio.TaskGroup() as group:
-        async with gate.authorize(approval, unit):
+        async with _authorized(gate, approval, unit):
             stopped = group.create_task(stop())
             await asyncio.wait_for(stopping.wait(), timeout=1)
             assert not stopped.done()
             with pytest.raises(SimulationInputError, match="session is stopping"):
-                async with gate.authorize(approval, unit):
+                async with _authorized(gate, approval, unit):
                     pytest.fail("stopping gate accepted new risk")
         await asyncio.wait_for(stopped, timeout=1)
 
@@ -434,9 +434,10 @@ async def test_paper_stop_denies_permit_when_requested_during_control_query() ->
         return True
 
     async def authorize() -> None:
-        with pytest.raises(SimulationInputError, match="session is stopping"):
-            async with gate.authorize(approval, unit):
-                pytest.fail("gate granted a pending permit after stop")
+        async with AsyncExitStack() as lifetime:
+            with pytest.raises(SimulationInputError, match="session is stopping"):
+                await gate.authorize(approval, unit, lifetime=lifetime)
+            assert not stopped.done()
 
     async def stop() -> None:
         release.set()
@@ -446,7 +447,16 @@ async def test_paper_stop_denies_permit_when_requested_during_control_query() ->
     async with asyncio.TaskGroup() as group:
         group.create_task(authorize())
         await asyncio.wait_for(querying.wait(), timeout=1)
-        group.create_task(stop())
+        stopped = group.create_task(stop())
+
+
+@asynccontextmanager
+async def _authorized(
+    gate: PaperRiskGate, approval: RiskApprovedEvent, unit: MagicMock
+) -> AsyncIterator[None]:
+    async with AsyncExitStack() as lifetime:
+        await gate.authorize(approval, unit, lifetime=lifetime)
+        yield
 
 
 def _authorization() -> tuple[PaperRiskGate, MagicMock, RiskApprovedEvent]:
@@ -493,15 +503,13 @@ def _paper_workflow(
     gate = MagicMock()
     gate.check = AsyncMock()
 
-    @asynccontextmanager
-    async def authorize(event: RiskApprovedEvent, transaction: object) -> AsyncIterator[None]:
+    async def authorize(
+        event: RiskApprovedEvent, transaction: object, *, lifetime: AsyncExitStack
+    ) -> None:
         assert transaction is unit
         await gate.check(event)
         gate.active = True
-        try:
-            yield
-        finally:
-            gate.active = False
+        lifetime.callback(setattr, gate, "active", False)
 
     async def commit() -> None:
         assert gate.active is True

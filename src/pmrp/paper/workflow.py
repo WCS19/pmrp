@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from contextlib import AbstractAsyncContextManager, AsyncExitStack
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from typing import Protocol
@@ -68,9 +68,13 @@ class PaperExecutionUnitOfWork(FillAccountingUnitOfWork, PaperAuthorizationTrans
 class PaperExecutionGate(Protocol):
     """Current authorization boundary for new paper execution."""
 
-    def authorize(
-        self, approval: RiskApprovedEvent, transaction: PaperAuthorizationTransaction
-    ) -> AbstractAsyncContextManager[None]:
+    async def authorize(
+        self,
+        approval: RiskApprovedEvent,
+        transaction: PaperAuthorizationTransaction,
+        *,
+        lifetime: AsyncExitStack,
+    ) -> None:
         """Hold authoritative paper risk and stop controls through the order commit."""
         ...
 
@@ -120,7 +124,7 @@ class PaperExecutionWorkflow:
                 raise SimulationInputError(
                     "paper account must have a seeded balance", reason_code="paper_balance_missing"
                 )
-            await permit.enter_async_context(self.gate.authorize(approval, unit))
+            await self.gate.authorize(approval, unit, lifetime=permit)
             outcome = self.lifecycle.project(approval, book, planner=self.planner)
             if not await unit.orders.claim(outcome.order, outcome.transitions):
                 return await _existing_result(

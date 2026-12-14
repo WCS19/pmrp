@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -99,10 +98,13 @@ class PaperRiskGate:
         async with self._permit:
             pass
 
-    @asynccontextmanager
     async def authorize(
-        self, approval: RiskApprovedEvent, transaction: PaperAuthorizationTransaction
-    ) -> AsyncIterator[None]:
+        self,
+        approval: RiskApprovedEvent,
+        transaction: PaperAuthorizationTransaction,
+        *,
+        lifetime: AsyncExitStack,
+    ) -> None:
         """Authorize a new order using durable evidence and transaction-scoped locks."""
 
         order, scope = approval.approved_order, self._scope
@@ -121,31 +123,30 @@ class PaperRiskGate:
             )
 
         self._check_running()
-        async with self._permit:
-            self._check_running()
-            if not await transaction.paper_accounts.lock_paper_account(
-                account_id=scope.account_id, exchange=scope.exchange
-            ):
-                raise SimulationInputError(
-                    "paper execution requires an enabled simulated account",
-                    reason_code="paper_account_unregistered",
-                )
-            if not await transaction.canonical_events.matches_risk_approval(approval):
-                raise SimulationInputError(
-                    "paper execution requires a persisted risk approval",
-                    reason_code="paper_approval_missing",
-                )
-            if not await transaction.kill_switches.lock_paper_execution_clear(
-                account_id=scope.account_id,
-                exchange_id=scope.exchange_id,
-                market_id=scope.market_id,
-                strategy_id=scope.strategy_id,
-            ):
-                raise SimulationInputError(
-                    "a durable kill switch blocks paper execution", reason_code="paper_kill_switch"
-                )
-            self._check_running()
-            yield
+        await lifetime.enter_async_context(self._permit)
+        self._check_running()
+        if not await transaction.paper_accounts.lock_paper_account(
+            account_id=scope.account_id, exchange=scope.exchange
+        ):
+            raise SimulationInputError(
+                "paper execution requires an enabled simulated account",
+                reason_code="paper_account_unregistered",
+            )
+        if not await transaction.canonical_events.matches_risk_approval(approval):
+            raise SimulationInputError(
+                "paper execution requires a persisted risk approval",
+                reason_code="paper_approval_missing",
+            )
+        if not await transaction.kill_switches.lock_paper_execution_clear(
+            account_id=scope.account_id,
+            exchange_id=scope.exchange_id,
+            market_id=scope.market_id,
+            strategy_id=scope.strategy_id,
+        ):
+            raise SimulationInputError(
+                "a durable kill switch blocks paper execution", reason_code="paper_kill_switch"
+            )
+        self._check_running()
 
     def _check_running(self) -> None:
         if self._stopping:
