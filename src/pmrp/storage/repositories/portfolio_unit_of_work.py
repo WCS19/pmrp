@@ -13,6 +13,7 @@ from pmrp.storage.repositories.journal_entries import JournalEntryRepository
 from pmrp.storage.repositories.kill_switches import KillSwitchRepository
 from pmrp.storage.repositories.orders import OrderRepository
 from pmrp.storage.repositories.outbox import OutboxMessageRepository
+from pmrp.storage.repositories.paper_account_seeds import PaperAccountSeedRepository
 from pmrp.storage.repositories.paper_accounts import PaperAccountRepository
 from pmrp.storage.repositories.pnl_attributions import PnlAttributionRepository
 from pmrp.storage.repositories.positions import PositionRepository
@@ -35,6 +36,7 @@ class SqlAlchemyPortfolioUnitOfWork:
         self._orders: OrderRepository | None = None
         self._outbox_messages: OutboxMessageRepository | None = None
         self._paper_accounts: PaperAccountRepository | None = None
+        self._paper_account_seeds: PaperAccountSeedRepository | None = None
         self._pnl_attributions: PnlAttributionRepository | None = None
         self._positions: PositionRepository | None = None
         self._reconciliation_results: ReconciliationResultRepository | None = None
@@ -51,6 +53,7 @@ class SqlAlchemyPortfolioUnitOfWork:
         self._orders = OrderRepository(session)
         self._outbox_messages = OutboxMessageRepository(session)
         self._paper_accounts = PaperAccountRepository(session)
+        self._paper_account_seeds = PaperAccountSeedRepository(session)
         self._pnl_attributions = PnlAttributionRepository(session)
         self._positions = PositionRepository(session)
         self._reconciliation_results = ReconciliationResultRepository(session)
@@ -75,6 +78,7 @@ class SqlAlchemyPortfolioUnitOfWork:
             self._orders = None
             self._outbox_messages = None
             self._paper_accounts = None
+            self._paper_account_seeds = None
             self._pnl_attributions = None
             self._positions = None
             self._reconciliation_results = None
@@ -151,6 +155,15 @@ class SqlAlchemyPortfolioUnitOfWork:
             raise UnitOfWorkStateError("portfolio unit of work is not active")
         _ = self._unit_of_work.session
         return self._paper_accounts
+
+    @property
+    def paper_account_seeds(self) -> PaperAccountSeedRepository:
+        """Return the opening-funds claims on this transaction."""
+
+        if self._paper_account_seeds is None:
+            raise UnitOfWorkStateError("portfolio unit of work is not active")
+        _ = self._unit_of_work.session
+        return self._paper_account_seeds
 
     @property
     def pnl_attributions(self) -> PnlAttributionRepository:

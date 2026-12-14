@@ -24,6 +24,7 @@ from pmrp.events import (
     EventFactory,
     default_event_type_registry,
 )
+from pmrp.paper.accounts import PaperAccountBootstrap, PaperAccountSeed
 from pmrp.paper.authorization import PaperExecutionScope, PaperRiskGate
 from pmrp.paper.execution import PaperFillPlanner
 from pmrp.paper.lifecycle import PaperOrderLifecycle
@@ -142,7 +143,7 @@ def test_migrations_upgrade_downgrade_and_reupgrade_empty_database() -> None:
     command.downgrade(alembic_config, "base")
     command.upgrade(alembic_config, "head")
     assert asyncio.run(_migration_state()) == (
-        "0023_position_carrying_cost",
+        "0024_paper_account_seeds",
         LOGICAL_SCHEMAS,
         True,
     )
@@ -438,6 +439,7 @@ def test_migrations_upgrade_downgrade_and_reupgrade_empty_database() -> None:
     asyncio.run(_assert_v2_wide_fill_journal_round_trips())
     asyncio.run(_assert_atomic_fill_accounting_workflow())
     asyncio.run(_assert_atomic_paper_execution_workflow())
+    asyncio.run(_assert_paper_account_opening_funds())
     asyncio.run(_assert_audited_position_backfill())
     asyncio.run(_assert_atomic_settlement_accounting_workflow())
     assert asyncio.run(_pnl_settlements_state()) == (
@@ -640,7 +642,7 @@ def test_migrations_upgrade_downgrade_and_reupgrade_empty_database() -> None:
 
     command.upgrade(alembic_config, "head")
     assert asyncio.run(_migration_state()) == (
-        "0023_position_carrying_cost",
+        "0024_paper_account_seeds",
         LOGICAL_SCHEMAS,
         True,
     )
@@ -4410,6 +4412,48 @@ async def _assert_v2_wide_fill_journal_round_trips() -> None:
             await session.commit()
         async with session_factory() as session:
             assert await JournalEntryRepository(session).get(entry.journal_entry_id) == entry
+    finally:
+        await engine.dispose()
+
+
+async def _assert_paper_account_opening_funds() -> None:
+    engine = create_database_engine(database_config_from_environment(os.environ, fallback_url=None))
+    sessions = create_session_factory(engine)
+
+    def transaction() -> SqlAlchemyPortfolioUnitOfWork:
+        return SqlAlchemyPortfolioUnitOfWork(session_factory=sessions)
+
+    clock = FrozenClock(datetime(2026, 7, 29, 12, tzinfo=UTC))
+    bootstrap = PaperAccountBootstrap(
+        transaction, EventFactory(clock=clock, registry=default_event_type_registry()), clock
+    )
+    seed = PaperAccountSeed(
+        ExchangeName.KALSHI, AccountId("acct_opening_funds"), Money(amount="100.25", currency="USD")
+    )
+    try:
+        async with sessions.begin() as session:
+            session.add(
+                ExchangeAccountRow(
+                    account_id=str(seed.account_id),
+                    exchange=seed.exchange.value,
+                    environment="paper",
+                    enabled=True,
+                )
+            )
+        async with asyncio.TaskGroup() as group:
+            first = group.create_task(bootstrap.open(seed))
+            second = group.create_task(bootstrap.open(seed))
+        assert first.result() == second.result()
+        assert first.result().available == Decimal("100.25")
+        with pytest.raises(InvariantViolationError, match="original funding"):
+            await bootstrap.open(replace(seed, opening_funds=Money(amount="200", currency="USD")))
+        assert await bootstrap.open(seed) == first.result()
+        event_id = EventId(f"evt_paper_seed_{seed.fingerprint.removeprefix('sha256:')[:32]}")
+        async with transaction() as unit:
+            entry = await unit.journal_entries.get_by_source_event(event_id)
+            assert entry is not None
+            assert len(entry.lines) == 2
+            assert sum(line.amount for line in entry.lines) == 0
     finally:
         await engine.dispose()
 
