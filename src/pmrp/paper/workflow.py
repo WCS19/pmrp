@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from typing import Protocol
 
+from pmrp.paper.authorization import PaperApprovalStore, PaperAuthorizationTransaction
 from pmrp.paper.execution import PaperFillPlanner
 from pmrp.paper.lifecycle import PaperOrderFillEvent, PaperOrderLifecycle
 from pmrp.portfolio import FillAccountingWorkflow, PortfolioCanonicalEvent
@@ -45,7 +47,11 @@ class _PaperEventStore(PortfolioEventStore, Protocol):
     ) -> None: ...
 
 
-class PaperExecutionUnitOfWork(FillAccountingUnitOfWork, Protocol):
+class _PaperCanonicalEventStore(_PaperEventStore, PaperApprovalStore, Protocol):
+    pass
+
+
+class PaperExecutionUnitOfWork(FillAccountingUnitOfWork, PaperAuthorizationTransaction, Protocol):
     @property
     def orders(self) -> _PaperOrderStore: ...
 
@@ -53,7 +59,7 @@ class PaperExecutionUnitOfWork(FillAccountingUnitOfWork, Protocol):
     def cash_balances(self) -> _PaperCashStore: ...
 
     @property
-    def canonical_events(self) -> _PaperEventStore: ...
+    def canonical_events(self) -> _PaperCanonicalEventStore: ...
 
     @property
     def outbox_messages(self) -> _PaperEventStore: ...
@@ -62,8 +68,14 @@ class PaperExecutionUnitOfWork(FillAccountingUnitOfWork, Protocol):
 class PaperExecutionGate(Protocol):
     """Current authorization boundary for new paper execution."""
 
-    async def check(self, approval: RiskApprovedEvent) -> None:
-        """Check authoritative paper risk and stop controls; raise to block execution."""
+    async def authorize(
+        self,
+        approval: RiskApprovedEvent,
+        transaction: PaperAuthorizationTransaction,
+        *,
+        lifetime: AsyncExitStack,
+    ) -> None:
+        """Hold authoritative paper risk and stop controls through the order commit."""
         ...
 
 
@@ -95,7 +107,8 @@ class PaperExecutionWorkflow:
             raise SimulationInputError(
                 "approval does not match the paper account", reason_code="paper_account_mismatch"
             )
-        async with self.unit_of_work_factory() as unit:
+        # The permit must outlive transaction exit, including rollback after a failed post.
+        async with AsyncExitStack() as permit, self.unit_of_work_factory() as unit:
             existing = await unit.orders.get(order.order_id)
             if existing is not None:
                 return await _existing_result(unit.orders, approval, existing)
@@ -111,32 +124,39 @@ class PaperExecutionWorkflow:
                 raise SimulationInputError(
                     "paper account must have a seeded balance", reason_code="paper_balance_missing"
                 )
-            await self.gate.check(approval)
+            await self.gate.authorize(approval, unit, lifetime=permit)
             outcome = self.lifecycle.project(approval, book, planner=self.planner)
             if not await unit.orders.claim(outcome.order, outcome.transitions):
                 return await _existing_result(
                     unit.orders, approval, await unit.orders.get(order.order_id)
                 )
-            if outcome.fill_events:
-                _require_spendable_cash(balance, outcome.fill_events)
-                for event in outcome.fill_events:
-                    await unit.canonical_events.add_events((event,))
-                    await unit.outbox_messages.add_events((event,))
-                    applied = await self.accounting.apply_in_transaction(
-                        unit,
-                        event.fill,
-                        currency=self.planner.currency,
-                        source_event_id=event.envelope.event_id,
-                        correlation_id=event.envelope.correlation_id,
-                        require_cash_balance=True,
-                    )
-                    if not applied.applied:
-                        raise SimulationInputError(
-                            "paper fill already belongs to a different posting",
-                            reason_code="paper_fill_conflict",
-                        )
+            await self._post_fills(unit, balance, outcome.fill_events)
             await unit.commit()
             return PaperExecutionResult(outcome.order, applied=True)
+
+    async def _post_fills(
+        self,
+        unit: PaperExecutionUnitOfWork,
+        balance: CashBalance,
+        events: tuple[PaperOrderFillEvent, ...],
+    ) -> None:
+        _require_spendable_cash(balance, events)
+        for event in events:
+            await unit.canonical_events.add_events((event,))
+            await unit.outbox_messages.add_events((event,))
+            applied = await self.accounting.apply_in_transaction(
+                unit,
+                event.fill,
+                currency=self.planner.currency,
+                source_event_id=event.envelope.event_id,
+                correlation_id=event.envelope.correlation_id,
+                require_cash_balance=True,
+            )
+            if not applied.applied:
+                raise SimulationInputError(
+                    "paper fill already belongs to a different posting",
+                    reason_code="paper_fill_conflict",
+                )
 
 
 async def _existing_result(

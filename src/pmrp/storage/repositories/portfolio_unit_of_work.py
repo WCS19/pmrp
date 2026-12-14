@@ -10,8 +10,10 @@ from pmrp.storage.repositories.canonical_events import CanonicalEventRepository
 from pmrp.storage.repositories.cash_balances import CashBalanceRepository
 from pmrp.storage.repositories.fills import FillRepository
 from pmrp.storage.repositories.journal_entries import JournalEntryRepository
+from pmrp.storage.repositories.kill_switches import KillSwitchRepository
 from pmrp.storage.repositories.orders import OrderRepository
 from pmrp.storage.repositories.outbox import OutboxMessageRepository
+from pmrp.storage.repositories.paper_accounts import PaperAccountRepository
 from pmrp.storage.repositories.pnl_attributions import PnlAttributionRepository
 from pmrp.storage.repositories.positions import PositionRepository
 from pmrp.storage.repositories.reconciliation_results import ReconciliationResultRepository
@@ -29,8 +31,10 @@ class SqlAlchemyPortfolioUnitOfWork:
         self._cash_balances: CashBalanceRepository | None = None
         self._fills: FillRepository | None = None
         self._journal_entries: JournalEntryRepository | None = None
+        self._kill_switches: KillSwitchRepository | None = None
         self._orders: OrderRepository | None = None
         self._outbox_messages: OutboxMessageRepository | None = None
+        self._paper_accounts: PaperAccountRepository | None = None
         self._pnl_attributions: PnlAttributionRepository | None = None
         self._positions: PositionRepository | None = None
         self._reconciliation_results: ReconciliationResultRepository | None = None
@@ -43,8 +47,10 @@ class SqlAlchemyPortfolioUnitOfWork:
         self._cash_balances = CashBalanceRepository(session)
         self._fills = FillRepository(session)
         self._journal_entries = JournalEntryRepository(session)
+        self._kill_switches = KillSwitchRepository(session)
         self._orders = OrderRepository(session)
         self._outbox_messages = OutboxMessageRepository(session)
+        self._paper_accounts = PaperAccountRepository(session)
         self._pnl_attributions = PnlAttributionRepository(session)
         self._positions = PositionRepository(session)
         self._reconciliation_results = ReconciliationResultRepository(session)
@@ -65,8 +71,10 @@ class SqlAlchemyPortfolioUnitOfWork:
             self._cash_balances = None
             self._fills = None
             self._journal_entries = None
+            self._kill_switches = None
             self._orders = None
             self._outbox_messages = None
+            self._paper_accounts = None
             self._pnl_attributions = None
             self._positions = None
             self._reconciliation_results = None
@@ -109,6 +117,15 @@ class SqlAlchemyPortfolioUnitOfWork:
         return self._journal_entries
 
     @property
+    def kill_switches(self) -> KillSwitchRepository:
+        """Return the kill-switch repository on the same transaction as portfolio writes."""
+
+        if self._kill_switches is None:
+            raise UnitOfWorkStateError("portfolio unit of work is not active")
+        _ = self._unit_of_work.session
+        return self._kill_switches
+
+    @property
     def orders(self) -> OrderRepository:
         """Return the active order claim and execution history repository."""
 
@@ -125,6 +142,15 @@ class SqlAlchemyPortfolioUnitOfWork:
             raise UnitOfWorkStateError("portfolio unit of work is not active")
         _ = self._unit_of_work.session
         return self._outbox_messages
+
+    @property
+    def paper_accounts(self) -> PaperAccountRepository:
+        """Return the simulated-account registry on this transaction."""
+
+        if self._paper_accounts is None:
+            raise UnitOfWorkStateError("portfolio unit of work is not active")
+        _ = self._unit_of_work.session
+        return self._paper_accounts
 
     @property
     def pnl_attributions(self) -> PnlAttributionRepository:
